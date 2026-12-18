@@ -10,11 +10,13 @@
 import os
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bmlab import proto
 from bmlab.gifs import prepare_frames, save_gif
+from bmlab.model import NS
 from bmlab.palette import color_of
 from bmlab.webshots import Shooter
 
@@ -48,6 +50,16 @@ class Node(dict):
         if key == 'col':
             self._on_set(key, value)
         super().__setitem__(key, value)
+
+
+def strip_names(xml_text):
+    """Убрать все подписи-имена (name=...) из BPMN-XML: схема без текста."""
+    for prefix, uri in NS.items():
+        ET.register_namespace(prefix, uri)
+    root = ET.fromstring(xml_text)
+    for el in root.iter():
+        el.attrib.pop('name', None)
+    return ET.tostring(root, encoding='unicode')
 
 
 def attach_col_log(run, structs):
@@ -113,14 +125,15 @@ def _markup(events):
     return badges, colors
 
 
-def build_states(run, events, hide_labels=None):
+def build_states(run, events, hide_labels=None, xml=None):
     """Кадр — один логический шаг одной структуры.
 
     Сначала все шаги процесса (1…N), затем подпроцессов: их обход не связан
     с обходом процесса и нумеруется самостоятельно (1…M).
     """
     hide_labels = hide_labels or []
-    states = [{'xml': run.source_xml, 'hide_labels': hide_labels}]
+    xml = xml or run.source_xml
+    states = [{'xml': xml, 'hide_labels': hide_labels}]
     shown = []
     for struct in sorted({ev['struct'] for ev in events}):
         struct_events = [ev for ev in events if ev['struct'] == struct]
@@ -128,7 +141,7 @@ def build_states(run, events, hide_labels=None):
             shown.extend(ev for ev in struct_events if ev['step'] == step)
             badges, colors = _markup(shown)
             states.append({
-                'xml': run.source_xml,
+                'xml': xml,
                 'badges': badges,
                 'colors': colors,
                 'hide_labels': hide_labels,
@@ -146,7 +159,8 @@ def main(probe=False):
                   'intermediateThrowEvent', 'boundaryEvent'}
     hide_labels = [nid for nid, n in run.diagram.nodes.items()
                    if n['tag'] in event_tags]
-    states = build_states(run, events, hide_labels)
+    states = build_states(run, events, hide_labels,
+                          strip_names(run.source_xml))
     print('events:', len(events), 'frames:', len(states))
 
     shooter = Shooter(WEB, STATES, width=1500, height=950, dpr=2)
