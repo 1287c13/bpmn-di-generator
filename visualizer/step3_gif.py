@@ -35,8 +35,10 @@ INTERP = 3                      # кадров интерполяции на о�
 START_HOLD, MOVE, HOLD, END_HOLD = 1500, 120, 450, 2200   # мс
 
 INK = '#111111'
-GRID = '#8E8E8E'
-GRID_SW = 0.32                  # сетка — очень тонкие линии
+NETWORK = '#3E3E3E'             # основная сеть (границы шагов/ролей) — ярче
+NETWORK_SW = 0.50
+SUBNET = '#A6A6A6'              # подсеть ветвей — тоньше и светлее
+SUBNET_SW = 0.28
 BORDER_SW = 0.85                # рамка сетки
 ELEM_SW = 1.15                  # контур элемента
 LABEL_MIN_FONT = 7.0            # нижний предел шрифта подписи в кадре, px
@@ -108,6 +110,81 @@ def element_svg(it, cx, cy, s):
     return ''.join(parts)
 
 
+def wrap_text(text, max_w, char_w):
+    """Перенос текста по словам под ширину max_w (оценка ширины символа)."""
+    lines, cur = [], ''
+    for word in text.split():
+        trial = (cur + ' ' + word).strip()
+        if cur and len(trial) * char_w > max_w:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def fit_text(text, box_w, box_h, max_font=7.0, min_font=3.0):
+    """Подобрать кегль и переносы, чтобы текст влез в бокс."""
+    font = max_font
+    while True:
+        lines = wrap_text(text, box_w, 0.56 * font)
+        if font <= min_font or len(lines) * font * 1.16 <= box_h:
+            return font, lines
+        font -= 0.25
+
+
+def text_block(lines, font, x, y, box_h, anchor='start'):
+    """Строки текста, отцентрованные по вертикали в боксе."""
+    lead = font * 1.16
+    ty = y + (box_h - len(lines) * lead) / 2.0 + font * 0.88
+    return ''.join(
+        '<text x="%.2f" y="%.2f" font-family="Segoe UI, Arial, sans-serif" '
+        'font-size="%.2f" fill="%s" text-anchor="%s">%s</text>'
+        % (x, ty + i * lead, font, INK, anchor, escape(line))
+        for i, line in enumerate(lines))
+
+
+def artifact_svg(art, fx, fy, s):
+    """Артефакт в кадре (ч/б): сноска (скобка + текст) или объект данных.
+
+    fx, fy — левый верхний угол габарита артефакта (в кольце резерва
+    артефактов ячейки); габарит включает собственную подпись артефакта.
+    """
+    sh = art['shape']
+    sx, sy = fx + sh['dx'] * s, fy + sh['dy'] * s
+    sw, shh = sh['w'] * s, sh['h'] * s
+    if art['tag'] == 'textAnnotation':
+        # сноска: скобка «[» (открыта вправо), внутри — текст сноски
+        out = ['<path d="M%.2f %.2fH%.2fV%.2fH%.2f" fill="none" stroke="%s" '
+               'stroke-width="%.2f"/>'
+               % (sx + sw, sy, sx, sy + shh, sx + sw, INK, ELEM_SW)]
+        text = (art.get('text') or '').strip()
+        if text:
+            font, lines = fit_text(text, max(1.0, sw - 5.0),
+                                   max(1.0, shh - 3.0))
+            out.append(text_block(lines, font, sx + 2.5, sy, shh))
+        return ''.join(out)
+    # объект данных: «документ» с загнутым углом + подпись под ним
+    fold = 0.30 * min(sw, shh)
+    out = ['<path d="M%.2f %.2fH%.2fL%.2f %.2fV%.2fH%.2fZ" fill="#FFFFFF" '
+           'stroke="%s" stroke-width="%.2f" stroke-linejoin="round"/>'
+           % (sx, sy, sx + sw - fold, sx + sw, sy + fold, sy + shh, sx,
+              INK, ELEM_SW),
+           '<path d="M%.2f %.2fV%.2fH%.2f" fill="none" stroke="%s" '
+           'stroke-width="%.2f"/>'
+           % (sx + sw - fold, sy, sy + fold, sx + sw, INK, ELEM_SW * 0.85)]
+    lb = art.get('label')
+    if lb and lb.get('text'):
+        lx, ly = fx + lb['dx'] * s, fy + lb['dy'] * s
+        lw, lh = lb['w'] * s, lb['h'] * s
+        font, lines = fit_text(lb['text'], max(1.0, lw), max(1.0, lh))
+        out.append(text_block(lines, font, lx + lw / 2.0, ly, lh,
+                              anchor='middle'))
+    return ''.join(out)
+
+
 def make_plan(grid, items):
     """Масштаб/размер кадра по финальной геометрии + слоты элементов."""
     widths, heights = list(grid.widths), list(grid.heights)
@@ -120,12 +197,14 @@ def make_plan(grid, items):
     for it in items:
         slots[it['id']] = grid.slot(it['step'], it['branch'], it['role'])
     return {'scale': scale, 'fh': fh, 'slots': slots,
+            'n_branches': grid.n_branches,
             'final_w': final_w, 'final_h': final_h}
 
 
 def svg_frame(state, plan):
-    """SVG-кадр: тонкая сетка и размещённые элементы (ч/б чертёж)."""
+    """SVG-кадр: сетка (двух тонов) и размещённые элементы с артефактами."""
     s, fh = plan['scale'], plan['fh']
+    n = plan['n_branches']
     xs = grid3.offsets(state['widths'])
     ys = grid3.offsets(state['heights'])
     W, H = xs[-1], ys[-1]
@@ -138,21 +217,34 @@ def svg_frame(state, plan):
     def Y(y):
         return oy + y * s
 
-    parts = []
-    v = ''.join('M%.2f %.2fV%.2f' % (X(x), Y(0), Y(H)) for x in xs[1:-1])
-    h = ''.join('M%.2f %.2fH%.2f' % (X(0), Y(y), X(W)) for y in ys[1:-1])
-    parts.append('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
-                 % (v, GRID, GRID_SW))
-    parts.append('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
-                 % (h, GRID, GRID_SW))
+    # границы тайлов (шаг × роль) — основная сеть; внутри тайла — подсеть ветвей
+    main, sub = [], []
+    for i in range(1, len(xs) - 1):
+        d = 'M%.2f %.2fV%.2f' % (X(xs[i]), Y(0), Y(H))
+        (main if i % n == 0 else sub).append(d)
+    for i in range(1, len(ys) - 1):
+        d = 'M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
+        (main if i % n == 0 else sub).append(d)
+
+    def path(items, color, sw):
+        if not items:
+            return ''
+        return ('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
+                % (''.join(items), color, sw))
+
+    parts = [path(sub, SUBNET, SUBNET_SW), path(main, NETWORK, NETWORK_SW)]
     parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
                  'fill="none" stroke="%s" stroke-width="%.2f"/>'
                  % (X(0), Y(0), W * s, H * s, INK, BORDER_SW))
     for it in state['placed']:
         ci, ri = plan['slots'][it['id']]
-        cx = (xs[ci] + xs[ci + 1]) / 2
-        cy = (ys[ri] + ys[ri + 1]) / 2
-        parts.append(element_svg(it, X(cx), Y(cy), s))
+        x0, x1 = xs[ci], xs[ci + 1]
+        y0, y1 = ys[ri], ys[ri + 1]
+        parts.append(element_svg(it, X((x0 + x1) / 2), Y((y0 + y1) / 2), s))
+        # артефакты элемента — в кольце резерва артефактов его ячейки
+        for place in grid3.artifact_rects(it, x0, y0, x1 - x0, y1 - y0):
+            parts.append(artifact_svg(place['art'], X(place['x']),
+                                      Y(place['y']), s))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
             'viewBox="0 0 %d %d"><rect x="0" y="0" width="%d" height="%d" '
             'fill="#FFFFFF"/>%s</svg>'
@@ -225,13 +317,19 @@ def probe(grid, items, plan):
              len(grid.cols), len(grid.rows)))
     print('final geometry: %.0f x %.0f (scale %.4f, frame %d x %d)'
           % (plan['final_w'], plan['final_h'], plan['scale'], FW, plan['fh']))
-    print('%-26s %-16s %2s %2s %2s %6s %6s  %s'
-          % ('id', 'tag', 'st', 'br', 'ro', 'w', 'h', 'slot cell'))
+    print('%-26s %-16s %2s %2s %2s %6s %6s %5s  %s'
+          % ('id', 'tag', 'st', 'br', 'ro', 'w', 'h', 'ring', 'slot cell'))
     for it in grid3.placement_order(items):
         ci, ri = grid.slot(it['step'], it['branch'], it['role'])
-        print('%-26s %-16s %2d %2d %2d %6.0f %6.0f  col %2d, row %2d'
+        print('%-26s %-16s %2d %2d %2d %6.0f %6.0f %5.0f  col %2d, row %2d'
               % (it['id'], it['tag'], it['step'], it['branch'], it['role'],
-                 it['w'], it['h'], ci + 1, ri + 1))
+                 it['w'], it['h'], it.get('ring', 0), ci + 1, ri + 1))
+    for it in grid3.placement_order(items):
+        for art in it.get('artifacts', ()):
+            print('  artifact %-22s of %-18s %-5s %4.0f x %4.0f  (ring %.0f)'
+                  % (art['id'], it['id'],
+                     'horiz' if art['horizontal'] else 'vert',
+                     art['w'], art['h'], it['ring']))
 
 
 def main(probe_only=False):

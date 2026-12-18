@@ -36,6 +36,8 @@ class Diagram:
         self.nodes = {}
         self.flows = {}
         self.lanes = []
+        self.associations = {}
+        self.artifacts = {}
         self.di_shapes = {}
         self.di_lanes = {}
         self.di_edges = {}
@@ -68,6 +70,22 @@ class Diagram:
                         'id': fid,
                         'source': child.get('sourceRef'),
                         'target': child.get('targetRef'),
+                    }
+                elif tag == 'association':
+                    aid = child.get('id')
+                    self.associations[aid] = {
+                        'id': aid,
+                        'source': child.get('sourceRef'),
+                        'target': child.get('targetRef'),
+                    }
+                elif tag in ('textAnnotation', 'dataObjectReference'):
+                    aid = child.get('id')
+                    text_el = child.find('bpmn:text', NS)
+                    self.artifacts[aid] = {
+                        'id': aid, 'tag': tag,
+                        'name': child.get('name') or '',
+                        'text': (text_el.text or '')
+                        if text_el is not None else '',
                     }
                 elif tag == 'laneSet':
                     for lane in child.findall('bpmn:lane', NS):

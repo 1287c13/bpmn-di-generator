@@ -169,6 +169,56 @@ def role_of(diagram, eid):
     return None if idx is None else idx + 1
 
 
+def artifact_size(diagram, aid):
+    """Габарит артефакта (форма ∪ подпись) из DI-слоя — для кольца резерва."""
+    b = diagram.di_shapes[aid]
+    sx, sy, sw, sh = b['x'], b['y'], b['w'], b['h']
+    x0, y0, x1, y1 = sx, sy, sx + sw, sy + sh
+    label_rect = None
+    if b.get('label_w') is not None:
+        label_rect = (b['label_x'], b['label_y'], b['label_w'], b['label_h'])
+        x0, y0 = min(x0, label_rect[0]), min(y0, label_rect[1])
+        x1 = max(x1, label_rect[0] + label_rect[2])
+        y1 = max(y1, label_rect[1] + label_rect[3])
+    label = None
+    if label_rect is not None:
+        lx, ly, lw, lh = label_rect
+        label = {'dx': lx - x0, 'dy': ly - y0, 'w': lw, 'h': lh}
+    return {
+        'w': x1 - x0, 'h': y1 - y0,
+        'shape': {'dx': sx - x0, 'dy': sy - y0, 'w': sw, 'h': sh},
+        'label': label,
+    }
+
+
+def element_artifacts(diagram, elems):
+    """Артефакты структуры, привязанные ассоциациями к её элементам.
+
+    Возвращает {id элемента: [артефакт, ...]}. Артефакт — словарь с габаритом
+    ('w', 'h', 'shape', 'label'), тегом, текстом/именем и ориентацией:
+    'horizontal' — вдоль длинной стороны (в полосу над/под элементом),
+    'thickness' — толщина, которую нужно заложить в кольцо резерва артефактов.
+    """
+    hosts = set(elems)
+    out = {}
+    for assoc in diagram.associations.values():
+        src, tgt = assoc['source'], assoc['target']
+        if src in hosts and tgt in diagram.artifacts:
+            host, aid = src, tgt
+        elif tgt in hosts and src in diagram.artifacts:
+            host, aid = tgt, src
+        else:
+            continue
+        art = dict(diagram.artifacts[aid])
+        art.update(artifact_size(diagram, aid))
+        if art['label'] is not None:
+            art['label'] = dict(art['label'], text=art['name'])
+        art['horizontal'] = art['w'] >= art['h']
+        art['thickness'] = art['h'] if art['horizontal'] else art['w']
+        out.setdefault(host, []).append(art)
+    return out
+
+
 # --- 3b. Сеть: глобальная сетка (столбцы и строки) ---------------------------
 
 class Grid:
@@ -193,9 +243,25 @@ class Grid:
                 self.row_index[(role, branch)])
 
 
-def required_cell(w, h):
-    """Требуемый размер ячейки под элемент: элемент + резервы шага 2."""
-    return w + 2 * ARTIFACT_RING, h + 2 * LINE_BAND + 2 * ARTIFACT_RING
+def required_cell(item):
+    """Требуемый размер ячейки: габарит элемента + резервы + артефакты.
+
+    Модель нижнего уровня (резервы слота) считается, хотя и не рисуется:
+    кольцо резерва артефактов толщиной R = max(ARTIFACT_RING, толщина
+    привязанных артефактов); артефакт лежит вдоль длинной стороны
+    (горизонтальный — в полосу над/под элементом, вертикальный — в боковую),
+    и его длина должна влезть в свободный отрезок кольца вне конфликтных зон
+    (отступ L от углов) — поэтому ячейка растёт и под длину артефакта.
+    """
+    ring = item.get('ring', ARTIFACT_RING)
+    w = item['w'] + 2 * ring
+    h = item['h'] + 2 * LINE_BAND + 2 * ring
+    for art in item.get('artifacts', ()):
+        if art['horizontal']:
+            w = max(w, art['w'] + 2 * ring + 2 * LINE_BAND)
+        else:
+            h = max(h, art['h'] + 2 * ring + 2 * LINE_BAND)
+    return w, h
 
 
 def build_network(diagram, sp_id=None):
@@ -207,12 +273,17 @@ def build_network(diagram, sp_id=None):
     elems = structure_elements(diagram, sp_id)
     branch = assign_branches(diagram, elems)
     step = assign_steps(diagram, elems)
+    artifacts = element_artifacts(diagram, elems)
     items = []
     for xml_idx, eid in enumerate(elems):
         size = element_size(diagram, eid)
         label = size['label']
         if label is not None:
             label = dict(label, text=diagram.nodes[eid]['name'])
+        arts = artifacts.get(eid, [])
+        ring = ARTIFACT_RING
+        if arts:                                    # кольцо под артефакты
+            ring = max(ring, max(a['thickness'] for a in arts))
         items.append({
             'id': eid,
             'tag': diagram.nodes[eid]['tag'],
@@ -222,6 +293,8 @@ def build_network(diagram, sp_id=None):
             'w': size['w'], 'h': size['h'],     # габарит: форма + подпись
             'shape': size['shape'],
             'label': label,
+            'ring': ring,                       # толщина кольца артефактов
+            'artifacts': arts,
             'xml_idx': xml_idx,
         })
     n_branches = max(it['branch'] for it in items)
@@ -254,7 +327,7 @@ def place(grid, item, widths=None, heights=None):
     стать не меньше требуемой ячейки элемента (max по уже размещённым).
     """
     ci, ri = grid.slot(item['step'], item['branch'], item['role'])
-    req_w, req_h = required_cell(item['w'], item['h'])
+    req_w, req_h = required_cell(item)
     widths = list(grid.widths if widths is None else widths)
     heights = list(grid.heights if heights is None else heights)
     widths[ci] = max(widths[ci], req_w)
@@ -268,6 +341,43 @@ def element_center(widths, heights, col_idx, row_idx):
     ys = offsets(heights)
     return ((xs[col_idx] + xs[col_idx + 1]) / 2,
             (ys[row_idx] + ys[row_idx + 1]) / 2)
+
+
+def artifact_rects(item, x0, y0, cell_w, cell_h):
+    """Где лежат артефакты элемента в кольце его ячейки (координаты сетки).
+
+    Модель нижнего уровня: резерв артефактов — кольцо по периметру ячейки
+    толщиной ring; конфликтные зоны (продолжение полос резерва линий в
+    кольцо) — отрезки по L от углов, артефакты их не занимают. Свободные
+    отрезки кольца: по горизонтали [R+L, W-R-L], по вертикали [R+L, H-R-L].
+    Горизонтальные артефакты кладутся в нижнюю полосу кольца, вертикальные —
+    в правую (центрируются в свободном отрезке; несколько — рядком).
+
+    Возвращает [{'art': артефакт, 'x', 'y'}] — левый верхний угол габарита
+    артефакта в координатах сетки.
+    """
+    ring = item.get('ring', ARTIFACT_RING)
+    gap = LINE_BAND
+    out = []
+    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
+    if horiz:
+        span0, span1 = x0 + ring + gap, x0 + cell_w - ring - gap
+        total = sum(a['w'] for a in horiz) + gap * (len(horiz) - 1)
+        cx = span0 + max(0.0, (span1 - span0 - total) / 2.0)
+        for art in horiz:
+            fy = y0 + cell_h - ring + (ring - art['h']) / 2.0
+            out.append({'art': art, 'x': cx, 'y': fy})
+            cx += art['w'] + gap
+    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
+    if vert:
+        span0, span1 = y0 + ring + gap, y0 + cell_h - ring - gap
+        total = sum(a['h'] for a in vert) + gap * (len(vert) - 1)
+        cy = span0 + max(0.0, (span1 - span0 - total) / 2.0)
+        for art in vert:
+            fx = x0 + cell_w - ring + (ring - art['w']) / 2.0
+            out.append({'art': art, 'x': fx, 'y': cy})
+            cy += art['h'] + gap
+    return out
 
 
 def placement_states(grid, items, interp=3):
