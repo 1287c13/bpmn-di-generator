@@ -115,12 +115,20 @@ def assign_steps(diagram, elems):
 
 
 def element_size(diagram, eid):
-    """Габарит элемента (вместе с подписью) — заглушка из DI-слоя.
+    """Габарит элемента (с подписью) — заглушка из DI-слоя.
 
-    Элемент занимает место вместе с подписью: габарит = форма
-    (BPMNShape/dc:Bounds) ∪ внешняя подпись (BPMNLabel/dc:Bounds), если
-    подпись есть (у событий, шлюзов, объектов данных). Возвращает словарь
-    {'w', 'h', 'shape': {dx, dy, w, h}, 'label': {dx, dy, w, h} | None}:
+    Подпись остаётся внутри резерва элемента: место под неё резервируется
+    в ячейке вместе с формой (ячейка растёт), но **центровка элемента — по
+    собственной геометрии** (форме), а не по объединению с подписью: центр
+    ячейки = центр формы, иначе линии, выходящие из центра элемента, «поедут»
+    из-за того, что подпись пририсована сбоку/снизу.
+
+    Поэтому габарит симметричен относительно формы: половина габарита по
+    каждой оси = max(полуформа, выступ подписи за центр), а форма стоит
+    ровно в центре габарита (и ячейки). Подпись — часть содержимого резерва
+    элемента, в резерв артефактов (кольцо) не выносится.
+
+    Возвращает {'w', 'h', 'shape': {dx, dy, w, h}, 'label': {dx, dy, w, h} | None}:
     смещения — относительно левого верхнего угла габарита.
 
     TODO (1): считать размер по правилам, как в yarbp (шрифт, переносы,
@@ -132,19 +140,25 @@ def element_size(diagram, eid):
         целиком. Пока у подпроцесса размер-заглушка из DI.
     """
     b = diagram.di_shapes[eid]
-    x0, y0 = b['x'], b['y']
-    x1, y1 = x0 + b['w'], y0 + b['h']
-    label = None
+    sx, sy, sw, sh = b['x'], b['y'], b['w'], b['h']
+    cx, cy = sx + sw / 2.0, sy + sh / 2.0          # центр формы
+    x0, y0, x1, y1 = sx, sy, sx + sw, sy + sh
+    label_rect = None
     if b.get('label_w') is not None:
-        lx, ly = b['label_x'], b['label_y']
-        lw, lh = b['label_w'], b['label_h']
-        x0, y0 = min(x0, lx), min(y0, ly)
-        x1, y1 = max(x1, lx + lw), max(y1, ly + lh)
-        label = {'dx': lx - x0, 'dy': ly - y0, 'w': lw, 'h': lh}
+        label_rect = (b['label_x'], b['label_y'], b['label_w'], b['label_h'])
+        x0, y0 = min(x0, label_rect[0]), min(y0, label_rect[1])
+        x1 = max(x1, label_rect[0] + label_rect[2])
+        y1 = max(y1, label_rect[1] + label_rect[3])
+    half_w = max(cx - x0, x1 - cx)                 # симметрично вокруг формы
+    half_h = max(cy - y0, y1 - cy)
+    ox, oy = cx - half_w, cy - half_h              # левый верхний угол габарита
+    label = None
+    if label_rect is not None:
+        lx, ly, lw, lh = label_rect
+        label = {'dx': lx - ox, 'dy': ly - oy, 'w': lw, 'h': lh}
     return {
-        'w': x1 - x0, 'h': y1 - y0,
-        'shape': {'dx': b['x'] - x0, 'dy': b['y'] - y0,
-                  'w': b['w'], 'h': b['h']},
+        'w': 2 * half_w, 'h': 2 * half_h,
+        'shape': {'dx': sx - ox, 'dy': sy - oy, 'w': sw, 'h': sh},
         'label': label,
     }
 
@@ -249,7 +263,7 @@ def place(grid, item, widths=None, heights=None):
 
 
 def element_center(widths, heights, col_idx, row_idx):
-    """Центр ячейки слота (резерв элемента центрирован в ячейке)."""
+    """Центр ячейки слота: центр габарита = центр формы элемента."""
     xs = offsets(widths)
     ys = offsets(heights)
     return ((xs[col_idx] + xs[col_idx + 1]) / 2,
