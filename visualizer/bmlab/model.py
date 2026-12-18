@@ -21,6 +21,12 @@ def _local(tag):
     return tag.split('}')[-1]
 
 
+def _flow_refs(node, name):
+    """Ссылки <bpmn:incoming>/<bpmn:outgoing> в порядке их объявления."""
+    return [r.text.strip() for r in node.findall('bpmn:%s' % name, NS)
+            if r.text]
+
+
 class Diagram:
     def __init__(self, path=None, xml_text=None):
         if xml_text is None:
@@ -51,6 +57,8 @@ class Diagram:
                         'id': nid, 'tag': tag,
                         'name': child.get('name') or '',
                         'parent': parent_id,
+                        'incoming': _flow_refs(child, 'incoming'),
+                        'outgoing': _flow_refs(child, 'outgoing'),
                     }
                     if tag == 'subProcess':
                         walk(child, nid)
