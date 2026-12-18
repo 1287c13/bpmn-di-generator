@@ -59,6 +59,9 @@ def strip_names(xml_text):
     root = ET.fromstring(xml_text)
     for el in root.iter():
         el.attrib.pop('name', None)
+        if el.tag.split('}')[-1] == 'textAnnotation':
+            for child in el:
+                child.text = None          # текст сноски — тоже подпись
     return ET.tostring(root, encoding='unicode')
 
 

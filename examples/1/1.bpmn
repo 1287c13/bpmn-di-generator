@@ -2,6 +2,9 @@
 <bpmn:definitions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" targetNamespace="http://bpmn.io/schema/bpmn" exporter="bpmn-js (https://demo.bpmn.io)" exporterVersion="18.9.0">
   <bpmn:collaboration id="Collaboration_0bqf8di">
     <bpmn:participant id="Participant_13dcy02" name="Some process" processRef="Process_1" />
+    <bpmn:messageFlow id="MessageFlow_1" name="Запрос" sourceRef="Activity_0l7rr36" targetRef="Activity_0713eoy" />
+    <bpmn:messageFlow id="MessageFlow_2" name="Данные" sourceRef="Activity_03wwucl" targetRef="Activity_1kvqvsf" />
+    <bpmn:messageFlow id="MessageFlow_3" name="Ответ" sourceRef="Activity_0ta7rb1" targetRef="Activity_1ncukmy" />
   </bpmn:collaboration>
   <bpmn:process id="Process_1" isExecutable="false">
     <bpmn:laneSet id="LaneSet_1o51x03">
@@ -217,6 +220,17 @@
       <bpmn:incoming>Flow_07oev3b</bpmn:incoming>
       <bpmn:outgoing>Flow_0qumnfw</bpmn:outgoing>
     </bpmn:task>
+    <bpmn:textAnnotation id="TextAnnotation_1">
+      <bpmn:text>Регламент согласования: длинная подпись артефакта к задаче Task_10 — проверяет расчёт размера</bpmn:text>
+    </bpmn:textAnnotation>
+    <bpmn:textAnnotation id="TextAnnotation_2">
+      <bpmn:text>Справочник номенклатуры — подпись артефакта к задаче Task_8.1</bpmn:text>
+    </bpmn:textAnnotation>
+    <bpmn:association id="Association_1" sourceRef="Activity_0713eoy" targetRef="TextAnnotation_1" />
+    <bpmn:association id="Association_2" sourceRef="Activity_1ncukmy" targetRef="TextAnnotation_2" />
+    <bpmn:dataObject id="DataObject_1" />
+    <bpmn:dataObjectReference id="DataObjectReference_1" name="Договор" dataObjectRef="DataObject_1" />
+    <bpmn:association id="Association_3" sourceRef="Activity_03wwucl" targetRef="DataObjectReference_1" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_1">
     <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Collaboration_0bqf8di">
@@ -612,6 +626,53 @@
       <bpmndi:BPMNEdge id="Flow_1ckgman_di" bpmnElement="Flow_1ckgman">
         <di:waypoint x="1360" y="685" />
         <di:waypoint x="1360" y="598" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="TextAnnotation_1_di" bpmnElement="TextAnnotation_1">
+        <dc:Bounds x="470" y="1010" width="200" height="56" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="TextAnnotation_2_di" bpmnElement="TextAnnotation_2">
+        <dc:Bounds x="860" y="900" width="180" height="56" />
+        <bpmndi:BPMNLabel />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DataObjectReference_1_di" bpmnElement="DataObjectReference_1">
+        <dc:Bounds x="840" y="580" width="36" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="832" y="634" width="52" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Association_1_di" bpmnElement="Association_1">
+        <di:waypoint x="520" y="990" />
+        <di:waypoint x="520" y="1010" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Association_2_di" bpmnElement="Association_2">
+        <di:waypoint x="880" y="1010" />
+        <di:waypoint x="880" y="956" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Association_3_di" bpmnElement="Association_3">
+        <di:waypoint x="760" y="670" />
+        <di:waypoint x="858" y="630" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MessageFlow_1_di" bpmnElement="MessageFlow_1">
+        <di:waypoint x="520" y="750" />
+        <di:waypoint x="520" y="910" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="528" y="820" width="44" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MessageFlow_2_di" bpmnElement="MessageFlow_2">
+        <di:waypoint x="760" y="750" />
+        <di:waypoint x="760" y="1010" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="768" y="870" width="48" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MessageFlow_3_di" bpmnElement="MessageFlow_3">
+        <di:waypoint x="1310" y="1050" />
+        <di:waypoint x="930" y="1050" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1100" y="1032" width="40" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>
