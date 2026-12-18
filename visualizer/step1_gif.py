@@ -159,7 +159,7 @@ def main(probe=False):
         return
 
     frames = prepare_frames(shots, width=GIF_WIDTH)
-    durations = [1500] + [500] * (len(frames) - 2) + [6000]
+    durations = [1500] + [500] * (len(frames) - 2) + [12000]
     gif = save_gif(frames, os.path.join(IMAGES, GIF_NAME), durations)
     png = os.path.join(IMAGES, PNG_NAME)
     frames[-1].save(png)
