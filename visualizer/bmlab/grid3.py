@@ -20,6 +20,7 @@
 """
 ARTIFACT_RING = 10.0   # R — кольцо резерва артефактов (по всем сторонам)
 LINE_BAND = 8.0        # L — полоса резерва линий (над и под элементом)
+ARTIFACT_GAP = 8.0     # G — мин. зазор между артефактом и объектом (элементом)
 CORRIDOR_MIN = 8.0     # g — пустой коридор (базовый размер ячейки сетки)
 
 
@@ -248,19 +249,22 @@ def required_cell(item):
 
     Модель нижнего уровня (резервы слота) считается, хотя и не рисуется:
     кольцо резерва артефактов толщиной R = max(ARTIFACT_RING, толщина
-    привязанных артефактов); артефакт лежит вдоль длинной стороны
+    привязанных артефактов + 2·ARTIFACT_GAP) — артефакт центрируется в полосе
+    кольца и отстоит от резерва элемента (объекта) и от края ячейки не меньше
+    чем на G = ARTIFACT_GAP. Артефакт лежит вдоль длинной стороны
     (горизонтальный — в полосу над/под элементом, вертикальный — в боковую),
     и его длина должна влезть в свободный отрезок кольца вне конфликтных зон
-    (отступ L от углов) — поэтому ячейка растёт и под длину артефакта.
+    (отступ max(L, G) от углов) — поэтому ячейка растёт и под длину артефакта.
     """
     ring = item.get('ring', ARTIFACT_RING)
+    inset = max(LINE_BAND, ARTIFACT_GAP)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
     for art in item.get('artifacts', ()):
         if art['horizontal']:
-            w = max(w, art['w'] + 2 * ring + 2 * LINE_BAND)
+            w = max(w, art['w'] + 2 * ring + 2 * inset)
         else:
-            h = max(h, art['h'] + 2 * ring + 2 * LINE_BAND)
+            h = max(h, art['h'] + 2 * ring + 2 * inset)
     return w, h
 
 
@@ -282,8 +286,9 @@ def build_network(diagram, sp_id=None):
             label = dict(label, text=diagram.nodes[eid]['name'])
         arts = artifacts.get(eid, [])
         ring = ARTIFACT_RING
-        if arts:                                    # кольцо под артефакты
-            ring = max(ring, max(a['thickness'] for a in arts))
+        if arts:                    # кольцо под артефакты + зазор G с двух сторон
+            ring = max(ring, max(a['thickness'] for a in arts)
+                       + 2 * ARTIFACT_GAP)
         items.append({
             'id': eid,
             'tag': diagram.nodes[eid]['tag'],
@@ -348,8 +353,10 @@ def artifact_rects(item, x0, y0, cell_w, cell_h):
 
     Модель нижнего уровня: резерв артефактов — кольцо по периметру ячейки
     толщиной ring; конфликтные зоны (продолжение полос резерва линий в
-    кольцо) — отрезки по L от углов, артефакты их не занимают. Свободные
-    отрезки кольца: по горизонтали [R+L, W-R-L], по вертикали [R+L, H-R-L].
+    кольцо) — отрезки от углов, артефакты их не занимают. Свободные отрезки
+    кольца: по горизонтали [R+gap, W-R-gap], по вертикали [R+gap, H-R-gap],
+    где gap = max(L, G); артефакт в полосе кольца центрирован, поэтому его
+    зазор до резерва элемента (объекта) и до края ячейки — G = ARTIFACT_GAP.
     Горизонтальные артефакты кладутся в нижнюю полосу кольца, вертикальные —
     в правую (центрируются в свободном отрезке; несколько — рядком).
 
@@ -357,7 +364,7 @@ def artifact_rects(item, x0, y0, cell_w, cell_h):
     артефакта в координатах сетки.
     """
     ring = item.get('ring', ARTIFACT_RING)
-    gap = LINE_BAND
+    gap = max(LINE_BAND, ARTIFACT_GAP)          # отступ от углов/зон + зазор
     out = []
     horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
     if horiz:
