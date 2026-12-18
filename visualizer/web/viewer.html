@@ -142,6 +142,13 @@ function drawGrid(viewer, grid) {
     });
   });
 
+  // скрыть только подписи (например, имена событий), фигуры оставить
+  (state.hide_labels || []).forEach(function (id) {
+    document.querySelectorAll(
+      '.djs-element[data-element-id="' + id + '_label"]'
+    ).forEach(function (el) { el.style.display = 'none'; });
+  });
+
   Object.keys(state.colors || {}).forEach(function (id) {
     const c = state.colors[id];
     document.querySelectorAll(

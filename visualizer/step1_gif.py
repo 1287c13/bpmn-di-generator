@@ -113,13 +113,14 @@ def _markup(events):
     return badges, colors
 
 
-def build_states(run, events):
+def build_states(run, events, hide_labels=None):
     """Кадр — один логический шаг одной структуры.
 
     Сначала все шаги процесса (1…N), затем подпроцессов: их обход не связан
     с обходом процесса и нумеруется самостоятельно (1…M).
     """
-    states = [{'xml': run.source_xml}]
+    hide_labels = hide_labels or []
+    states = [{'xml': run.source_xml, 'hide_labels': hide_labels}]
     shown = []
     for struct in sorted({ev['struct'] for ev in events}):
         struct_events = [ev for ev in events if ev['struct'] == struct]
@@ -130,6 +131,7 @@ def build_states(run, events):
                 'xml': run.source_xml,
                 'badges': badges,
                 'colors': colors,
+                'hide_labels': hide_labels,
             })
     return states
 
@@ -139,7 +141,12 @@ def main(probe=False):
     os.makedirs(SHOTS, exist_ok=True)
     run = proto.StepRun(EX1)
     events = collect_events(run)
-    states = build_states(run, events)
+    # имена событий лишние — скрываем подписи стартовых/конечных событий
+    event_tags = {'startEvent', 'endEvent', 'intermediateCatchEvent',
+                  'intermediateThrowEvent', 'boundaryEvent'}
+    hide_labels = [nid for nid, n in run.diagram.nodes.items()
+                   if n['tag'] in event_tags]
+    states = build_states(run, events, hide_labels)
     print('events:', len(events), 'frames:', len(states))
 
     shooter = Shooter(WEB, STATES, width=1500, height=950, dpr=2)
