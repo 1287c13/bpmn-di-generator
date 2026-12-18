@@ -107,6 +107,8 @@ class Diagram:
                     if lb is not None:
                         data['label_x'] = float(lb.get('x'))
                         data['label_y'] = float(lb.get('y'))
+                        data['label_w'] = float(lb.get('width'))
+                        data['label_h'] = float(lb.get('height'))
                 if ref in self.lane_ids or ref.startswith('Participant'):
                     self.di_lanes[ref] = data
                 else:

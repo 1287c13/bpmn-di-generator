@@ -115,18 +115,38 @@ def assign_steps(diagram, elems):
 
 
 def element_size(diagram, eid):
-    """Размер элемента (w, h) — заглушка: берём из DI-слоя (dc:Bounds).
+    """Габарит элемента (вместе с подписью) — заглушка из DI-слоя.
+
+    Элемент занимает место вместе с подписью: габарит = форма
+    (BPMNShape/dc:Bounds) ∪ внешняя подпись (BPMNLabel/dc:Bounds), если
+    подпись есть (у событий, шлюзов, объектов данных). Возвращает словарь
+    {'w', 'h', 'shape': {dx, dy, w, h}, 'label': {dx, dy, w, h} | None}:
+    смещения — относительно левого верхнего угла габарита.
 
     TODO (1): считать размер по правилам, как в yarbp (шрифт, переносы,
-        отступы вокруг текста), и дополнительно убедиться, что в расчёт
-        входят подписи артефактов и шлюзов (подписи стрелок — не входят).
+        отступы вокруг текста), и убедиться, что в расчёт входят подписи
+        артефактов, событий и шлюзов (подписи стрелок — не входят).
     TODO (2): размер подпроцесса — рекурсивно: прогнать ВСЕ проходы
         алгоритма для собственной структуры подпроцесса (его сеть строится
         независимо, как у процесса); делать, когда алгоритм будет готов
         целиком. Пока у подпроцесса размер-заглушка из DI.
     """
-    bounds = diagram.di_shapes[eid]
-    return bounds['w'], bounds['h']
+    b = diagram.di_shapes[eid]
+    x0, y0 = b['x'], b['y']
+    x1, y1 = x0 + b['w'], y0 + b['h']
+    label = None
+    if b.get('label_w') is not None:
+        lx, ly = b['label_x'], b['label_y']
+        lw, lh = b['label_w'], b['label_h']
+        x0, y0 = min(x0, lx), min(y0, ly)
+        x1, y1 = max(x1, lx + lw), max(y1, ly + lh)
+        label = {'dx': lx - x0, 'dy': ly - y0, 'w': lw, 'h': lh}
+    return {
+        'w': x1 - x0, 'h': y1 - y0,
+        'shape': {'dx': b['x'] - x0, 'dy': b['y'] - y0,
+                  'w': b['w'], 'h': b['h']},
+        'label': label,
+    }
 
 
 def role_of(diagram, eid):
@@ -175,14 +195,19 @@ def build_network(diagram, sp_id=None):
     step = assign_steps(diagram, elems)
     items = []
     for xml_idx, eid in enumerate(elems):
-        w, h = element_size(diagram, eid)
+        size = element_size(diagram, eid)
+        label = size['label']
+        if label is not None:
+            label = dict(label, text=diagram.nodes[eid]['name'])
         items.append({
             'id': eid,
             'tag': diagram.nodes[eid]['tag'],
             'branch': branch[eid],
             'step': step[eid],
             'role': role_of(diagram, eid),
-            'w': w, 'h': h,
+            'w': size['w'], 'h': size['h'],     # габарит: форма + подпись
+            'shape': size['shape'],
+            'label': label,
             'xml_idx': xml_idx,
         })
     n_branches = max(it['branch'] for it in items)

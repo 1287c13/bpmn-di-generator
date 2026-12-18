@@ -3,12 +3,14 @@
 Сетка — модель шага 2: сеть (столбцы «шаг × ветка» × строки «роль × ветка»).
 В сетку по одной ставятся элементы процесса: постановка расширяет столбец и
 строку ветки (коридоры) до резерва элемента, сетка плавно пересчитывается.
-Размеры элементов — заглушки из DI-слоя (TODO см. bmlab/grid3.py).
-Кадры ч/б, без подписей; стрелки — следующий шаг.
+Габарит элемента — форма вместе с внешней подписью (DI): подпись рисуется
+с элементом. Размеры — заглушки из DI-слоя (TODO см. bmlab/grid3.py).
+Кадры ч/б; стрелки — следующий шаг.
 """
 import os
 import sys
 import tempfile
+from html import escape
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,16 +37,15 @@ GRID = '#8E8E8E'
 GRID_SW = 0.32                  # сетка — очень тонкие линии
 BORDER_SW = 0.85                # рамка сетки
 ELEM_SW = 1.15                  # контур элемента
+LABEL_MIN_FONT = 7.0            # нижний предел шрифта подписи в кадре, px
 
 GIF_NAME = 'step-03-grid-placement.gif'
 PNG_NAME = 'step-03-grid-placement.png'
 
 
-def element_svg(it, cx, cy, s):
-    """Элемент в кадре (ч/б): контур по типу BPMN, заливка белая."""
-    w, h = it['w'] * s, it['h'] * s
-    x, y = cx - w / 2, cy - h / 2
-    tag = it['tag']
+def shape_svg(tag, x, y, w, h):
+    """Форма элемента в кадре (ч/б): контур по типу BPMN, заливка белая."""
+    cx, cy = x + w / 2, y + h / 2
     if tag in ('startEvent', 'endEvent'):
         sw = 2.5 if tag == 'endEvent' else ELEM_SW
         return ('<circle cx="%.2f" cy="%.2f" r="%.2f" fill="#FFFFFF" '
@@ -77,6 +78,30 @@ def element_svg(it, cx, cy, s):
                    % (bx + 2.2, by + m / 2, bx + m - 2.2,
                       bx + m / 2, by + 2.2, by + m - 2.2, INK))
     return ''.join(out)
+
+
+def element_svg(it, cx, cy, s):
+    """Элемент целиком (габарит: форма + внешняя подпись) по центру (cx, cy).
+
+    Подпись — часть элемента: рисуется там, где задана в DI (относительно
+    формы), и входит в габарит, по которому считается ячейка.
+    """
+    fx = cx - it['w'] * s / 2
+    fy = cy - it['h'] * s / 2
+    sh = it['shape']
+    parts = [shape_svg(it['tag'], fx + sh['dx'] * s, fy + sh['dy'] * s,
+                       sh['w'] * s, sh['h'] * s)]
+    lb = it.get('label')
+    if lb:
+        lx, ly = fx + lb['dx'] * s, fy + lb['dy'] * s
+        lw, lh = lb['w'] * s, lb['h'] * s
+        fs = max(lh * 0.80, LABEL_MIN_FONT)   # в кадре — читаемо, не пыль
+        parts.append(
+            '<text x="%.2f" y="%.2f" font-family="Segoe UI, Arial, '
+            'sans-serif" font-size="%.2f" fill="%s" text-anchor="middle" '
+            'dominant-baseline="central">%s</text>'
+            % (lx + lw / 2, ly + lh / 2, fs, INK, escape(lb['text'])))
+    return ''.join(parts)
 
 
 def make_plan(grid, items):
