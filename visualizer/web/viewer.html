@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>BPMN pass viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden;
+               font-family: 'Segoe UI', Arial, sans-serif; background: #fff; }
+  #caption { padding: 10px 18px 6px; }
+  #title { font-size: 21px; font-weight: 600; color: #10233A; }
+  #subtitle { font-size: 14px; color: #51606E; margin-top: 3px; }
+  #canvas { position: absolute; top: 68px; left: 0; right: 0; bottom: 0; }
+  #notes { position: absolute; left: 18px; bottom: 10px; font-size: 13px;
+           color: #51606E; z-index: 6; }
+  .badge-row { display: flex; gap: 3px; transform: translate(-50%, -105%); }
+  .badge { min-width: 22px; height: 22px; border-radius: 11px; background: #20262E;
+           color: #fff; font: 700 12px/22px Arial, sans-serif; text-align: center;
+           padding: 0 5px; box-sizing: border-box; }
+  .bjs-powered-by { display: none !important; }
+</style>
+</head>
+<body>
+<div id="caption">
+  <div id="title"></div>
+  <div id="subtitle"></div>
+</div>
+<div id="canvas"></div>
+<div id="notes"></div>
+<script src="/vendor/bpmn-viewer.js"></script>
+<script>
+window.__ready = false;
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+  });
+}
+
+function drawGrid(viewer, grid) {
+  const canvas = viewer.get('canvas');
+  const vb = canvas.viewbox();
+  const inner = vb.inner || vb;
+  const container = document.getElementById('canvas');
+  const rect = container.getBoundingClientRect();
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('width', rect.width);
+  svg.setAttribute('height', rect.height);
+  svg.style.position = 'absolute';
+  svg.style.left = '0';
+  svg.style.top = '0';
+  svg.style.pointerEvents = 'none';
+  svg.style.zIndex = 4;
+
+  const tx = function (x) { return (x - inner.x) * vb.scale; };
+  const ty = function (y) { return (y - inner.y) * vb.scale; };
+
+  function add(tag, attrs, text) {
+    const el = document.createElementNS(NS, tag);
+    Object.keys(attrs).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+    if (text !== undefined) el.textContent = text;
+    svg.appendChild(el);
+    return el;
+  }
+
+  (grid.v || []).forEach(function (g) {
+    const x = tx(g.pos);
+    add('line', { x1: x, y1: 0, x2: x, y2: rect.height,
+                  stroke: g.color || '#C9D3DE', 'stroke-width': 1,
+                  'stroke-dasharray': '5 4' });
+    if (g.label) add('text', { x: x + 3, y: 12, fill: '#8A99A8',
+                               'font-size': 11 }, g.label);
+  });
+  (grid.h || []).forEach(function (g) {
+    const y = ty(g.pos);
+    add('line', { x1: 0, y1: y, x2: rect.width, y2: y,
+                  stroke: g.color || '#C9D3DE', 'stroke-width': 1,
+                  'stroke-dasharray': '5 4' });
+    if (g.label) add('text', { x: 3, y: y - 3, fill: '#8A99A8',
+                               'font-size': 11 }, g.label);
+  });
+  container.appendChild(svg);
+}
+
+(async function () {
+  const params = new URLSearchParams(location.search);
+  const fid = params.get('f') || '0';
+  let state;
+  try {
+    state = await (await fetch('/states/' + fid + '.json')).json();
+  } catch (e) {
+    document.getElementById('subtitle').textContent = 'STATE LOAD ERROR: ' + e;
+    window.__ready = true;
+    return;
+  }
+  document.getElementById('title').textContent = state.title || '';
+  document.getElementById('subtitle').textContent = state.subtitle || '';
+  document.getElementById('notes').innerHTML = (state.notes || [])
+    .map(function (t) { return '<div>' + esc(t) + '</div>'; }).join('');
+  var captionEl = document.getElementById('caption');
+  var canvasEl = document.getElementById('canvas');
+  var hasCaption = Boolean(state.title || state.subtitle);
+  captionEl.style.display = hasCaption ? '' : 'none';
+  canvasEl.style.top = hasCaption ? (captionEl.offsetHeight + 'px') : '0px';
+
+  const viewer = new BpmnJS({ container: '#canvas' });
+  try {
+    await viewer.importXML(state.xml);
+  } catch (e) {
+    document.getElementById('subtitle').textContent += ' | IMPORT ERROR: ' + e;
+    window.__ready = true;
+    return;
+  }
+  const canvas = viewer.get('canvas');
+  canvas.zoom('fit-viewport');
+
+  const overlays = viewer.get('overlays');
+  const elementRegistry = viewer.get('elementRegistry');
+  Object.keys(state.badges || {}).forEach(function (id) {
+    var list = state.badges[id];
+    if (!Array.isArray(list)) list = [{ text: list }];
+    var el = elementRegistry.get(id);
+    if (!el) return;
+    var html = '<div class="badge-row">' + list.map(function (b) {
+      var bg = b.color || '#20262E';
+      return '<div class="badge" style="background:' + esc(bg) + '">' +
+        esc(String(b.text)) + '</div>';
+    }).join('') + '</div>';
+    try {
+      overlays.add(id, 'badge', {
+        position: { top: 0, left: el.width / 2 },
+        html: html
+      });
+    } catch (e) { /* элемент мог не отрисоваться */ }
+  });
+
+  (state.hidden || []).forEach(function (id) {
+    [id, id + '_label'].forEach(function (eid) {
+      document.querySelectorAll(
+        '.djs-element[data-element-id="' + eid + '"]'
+      ).forEach(function (el) { el.style.display = 'none'; });
+    });
+  });
+
+  Object.keys(state.colors || {}).forEach(function (id) {
+    const c = state.colors[id];
+    document.querySelectorAll(
+      '.djs-element[data-element-id="' + id + '"] .djs-visual > *'
+    ).forEach(function (el) {
+      if (c.fill) el.style.fill = c.fill;
+      if (c.stroke) el.style.stroke = c.stroke;
+    });
+  });
+
+  if (state.grid) drawGrid(viewer, state.grid);
+  if (state.hlines || state.vlines) drawGrid(viewer, {
+    v: state.vlines || [], h: state.hlines || []
+  });
+
+  window.__ready = true;
+}());
+</script>
+</body>
+</html>

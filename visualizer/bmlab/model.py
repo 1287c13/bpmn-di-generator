@@ -1,0 +1,120 @@
+"""Разбор BPMN-файла: структура процесса + исходный DI-слой."""
+import xml.etree.ElementTree as ET
+
+NS = {
+    'bpmn': 'http://www.omg.org/spec/BPMN/20100524/MODEL',
+    'bpmndi': 'http://www.omg.org/spec/BPMN/20100524/DI',
+    'dc': 'http://www.omg.org/spec/DD/20100524/DC',
+    'di': 'http://www.omg.org/spec/DD/20100524/DI',
+}
+
+FLOW_NODE_TAGS = {
+    'startEvent', 'endEvent', 'task', 'userTask', 'serviceTask', 'scriptTask',
+    'manualTask', 'sendTask', 'receiveTask', 'subProcess', 'callActivity',
+    'exclusiveGateway', 'parallelGateway', 'inclusiveGateway',
+    'eventBasedGateway', 'complexGateway', 'intermediateCatchEvent',
+    'intermediateThrowEvent', 'boundaryEvent',
+}
+
+
+def _local(tag):
+    return tag.split('}')[-1]
+
+
+class Diagram:
+    def __init__(self, path=None, xml_text=None):
+        if xml_text is None:
+            with open(path, 'r', encoding='utf-8') as f:
+                xml_text = f.read()
+        root = ET.fromstring(xml_text)
+        self.nodes = {}
+        self.flows = {}
+        self.lanes = []
+        self.di_shapes = {}
+        self.di_lanes = {}
+        self.di_edges = {}
+        self._parse_process(root)
+        self._parse_di(root)
+
+    def _parse_process(self, root):
+        process = root.find('bpmn:process', NS)
+        if process is None:
+            raise ValueError('no <bpmn:process> in file')
+        self.process_id = process.get('id')
+
+        def walk(node, parent_id):
+            for child in node:
+                tag = _local(child.tag)
+                if tag in FLOW_NODE_TAGS:
+                    nid = child.get('id')
+                    self.nodes[nid] = {
+                        'id': nid, 'tag': tag,
+                        'name': child.get('name') or '',
+                        'parent': parent_id,
+                    }
+                    if tag == 'subProcess':
+                        walk(child, nid)
+                elif tag == 'sequenceFlow':
+                    fid = child.get('id')
+                    self.flows[fid] = {
+                        'id': fid,
+                        'source': child.get('sourceRef'),
+                        'target': child.get('targetRef'),
+                    }
+                elif tag == 'laneSet':
+                    for lane in child.findall('bpmn:lane', NS):
+                        refs = [r.text.strip()
+                                for r in lane.findall('bpmn:flowNodeRef', NS)
+                                if r.text]
+                        self.lanes.append({
+                            'id': lane.get('id'),
+                            'name': lane.get('name') or '',
+                            'nodes': refs,
+                        })
+
+        walk(process, None)
+        self.lane_ids = {lane['id'] for lane in self.lanes}
+        self._node_lane = {}
+        for idx, lane in enumerate(self.lanes):
+            for nid in lane['nodes']:
+                self._node_lane[nid] = idx
+
+    def _parse_di(self, root):
+        for el in root.iter():
+            tag = _local(el.tag)
+            if tag == 'BPMNShape':
+                ref = el.get('bpmnElement')
+                bounds = el.find('dc:Bounds', NS)
+                if bounds is None or ref is None:
+                    continue
+                data = {
+                    'x': float(bounds.get('x')),
+                    'y': float(bounds.get('y')),
+                    'w': float(bounds.get('width')),
+                    'h': float(bounds.get('height')),
+                }
+                label = el.find('bpmndi:BPMNLabel', NS)
+                if label is not None:
+                    lb = label.find('dc:Bounds', NS)
+                    if lb is not None:
+                        data['label_x'] = float(lb.get('x'))
+                        data['label_y'] = float(lb.get('y'))
+                if ref in self.lane_ids or ref.startswith('Participant'):
+                    self.di_lanes[ref] = data
+                else:
+                    self.di_shapes[ref] = data
+            elif tag == 'BPMNEdge':
+                ref = el.get('bpmnElement')
+                if ref is None:
+                    continue
+                waypoints = []
+                for wp in el.findall('di:waypoint', NS):
+                    waypoints.append((float(wp.get('x')), float(wp.get('y'))))
+                self.di_edges[ref] = {'waypoints': waypoints}
+
+    def lane_index(self, node_id):
+        """Индекс дорожки (0-based) для узла, либо None."""
+        return self._node_lane.get(node_id)
+
+    def nodes_in_subprocess(self, sp_id):
+        return [nid for nid, n in self.nodes.items() if n['parent'] == sp_id]
