@@ -94,28 +94,43 @@ def collect_events(run):
             'id': eid,
             'branch': branch,
             'step': step,
+            'struct': idx,
             'color': offsets[idx] + branch - 1,
         })
     return events
 
 
+def _markup(events):
+    badges, colors = {}, {}
+    for ev in events:
+        nid = ev['id']
+        fill, stroke = color_of(ev['color'])
+        badges[nid] = [
+            {'text': str(ev['branch']), 'color': stroke},
+            {'text': str(ev['step']), 'color': STEP_COLOR},
+        ]
+        colors[nid] = {'fill': fill, 'stroke': stroke}
+    return badges, colors
+
+
 def build_states(run, events):
+    """Кадр — один логический шаг одной структуры.
+
+    Сначала все шаги процесса (1…N), затем подпроцессов: их обход не связан
+    с обходом процесса и нумеруется самостоятельно (1…M).
+    """
     states = [{'xml': run.source_xml}]
-    for k in range(1, len(events) + 1):
-        badges, colors = {}, {}
-        for ev in events[:k]:
-            nid = ev['id']
-            fill, stroke = color_of(ev['color'])
-            badges[nid] = [
-                {'text': str(ev['branch']), 'color': stroke},
-                {'text': str(ev['step']), 'color': STEP_COLOR},
-            ]
-            colors[nid] = {'fill': fill, 'stroke': stroke}
-        states.append({
-            'xml': run.source_xml,
-            'badges': badges,
-            'colors': colors,
-        })
+    shown = []
+    for struct in sorted({ev['struct'] for ev in events}):
+        struct_events = [ev for ev in events if ev['struct'] == struct]
+        for step in sorted({ev['step'] for ev in struct_events}):
+            shown.extend(ev for ev in struct_events if ev['step'] == step)
+            badges, colors = _markup(shown)
+            states.append({
+                'xml': run.source_xml,
+                'badges': badges,
+                'colors': colors,
+            })
     return states
 
 
@@ -144,7 +159,7 @@ def main(probe=False):
         return
 
     frames = prepare_frames(shots, width=GIF_WIDTH)
-    durations = [1500] + [420] * (len(frames) - 2) + [3000]
+    durations = [1500] + [500] * (len(frames) - 2) + [6000]
     gif = save_gif(frames, os.path.join(IMAGES, GIF_NAME), durations)
     png = os.path.join(IMAGES, PNG_NAME)
     frames[-1].save(png)
