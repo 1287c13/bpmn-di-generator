@@ -121,3 +121,114 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
         out[fid] = {'id': fid, 'kind': 'sequence', 'waypoints': wps,
                     'label': label, 'name': f.get('name', ''), 'type': a_type}
     return out
+
+
+# --- A14. Развод артефактов с линиями ----------------------------------------
+
+def _seg_crosses_rect(p, q, rect, eps=1e-6):
+    """Пересекает ли отрезок p–q внутренность прямоугольника (x, y, w, h)."""
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x + eps, y + eps, x + w - eps, y + h - eps
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
+
+
+def _art_hits(rect, segs):
+    return any(_seg_crosses_rect(p, q, rect) for p, q in segs)
+
+
+def resolve_artifacts(grid, items, widths, heights, flows):
+    """A14: развод артефактов с линиями — линия пересекла, артефакт в сторону.
+
+    Артефакт лежит в полосе кольца своей ячейки (`grid3.artifact_rects`).
+    После расчёта линий для каждого артефакта:
+      1) если ни один сегмент линии не пересекает его габарит — остаётся;
+      2) иначе сдвигается вдоль своей полосы (горизонтальный — по x,
+         вертикальный — по y) на минимальный сдвиг, освобождающий от всех
+         линий; сдвиг не выходит за свободный отрезок полосы (вне
+         конфликтных зон: `[R+gap, W−R−gap]` / `[R+gap, H−R−gap]`,
+         `gap = max(L, G)`);
+      3) если в своей полосе места нет — переносится в следующую полосу
+         кольца по периметру (по часовой: правая → нижняя → левая → верхняя)
+         и центрируется в её свободном отрезке;
+      4) если свободного места нет нигде — остаётся на месте.
+
+    `flows` — {flow_id: {'waypoints': [...]}} (маршруты sequence flow).
+    Возвращает {id элемента: [{'art', 'x', 'y'}, ...]} в координатах сетки.
+    """
+    xs = grid3.offsets(widths)
+    ys = grid3.offsets(heights)
+    segs = []
+    for fl in flows.values():
+        wps = fl['waypoints']
+        segs.extend(zip(wps, wps[1:]))
+    gap = max(grid3.LINE_BAND, grid3.ARTIFACT_GAP)
+    out = {}
+    for it in items:
+        ci, ri = grid.slot(it['step'], it['branch'], it['role'])
+        x0, y0 = xs[ci], ys[ri]
+        W, H = xs[ci + 1] - x0, ys[ri + 1] - y0
+        places = grid3.artifact_rects(it, x0, y0, W, H)
+        if not places:
+            continue
+        ring = it.get('ring', grid3.ARTIFACT_RING)
+        for pl in places:
+            art = pl['art']
+            w, h = art['w'], art['h']
+            x, y = pl['x'], pl['y']
+            if not _art_hits((x, y, w, h), segs):
+                continue
+            horiz = art['horizontal']
+            # 1) сдвиг вдоль своей полосы
+            if horiz:
+                lo = x0 + ring + gap
+                hi = x0 + W - ring - gap - w
+                cur = x
+            else:
+                lo = y0 + ring + gap
+                hi = y0 + H - ring - gap - h
+                cur = y
+            best = None
+            if hi >= lo - 1e-9:
+                cands = {lo, hi}
+                for p, q in segs:
+                    if horiz:
+                        cands.add(min(p[0], q[0]) - w)
+                        cands.add(max(p[0], q[0]))
+                    else:
+                        cands.add(min(p[1], q[1]) - h)
+                        cands.add(max(p[1], q[1]))
+                for c in sorted(cands, key=lambda t: abs(t - cur)):
+                    if c < lo - 1e-9 or c > hi + 1e-9:
+                        continue
+                    rect = (c, y, w, h) if horiz else (x, c, w, h)
+                    if not _art_hits(rect, segs):
+                        best = c
+                        break
+            if best is not None:
+                if horiz:
+                    pl['x'] = best
+                else:
+                    pl['y'] = best
+                continue
+            # 2) другая полоса кольца — по часовой от текущей
+            band = 'b' if horiz else 'r'
+            order = ['r', 'b', 'l', 't']
+            k = order.index(band)
+            for nb in order[k + 1:] + order[:k]:
+                if nb == 'b':
+                    cand = (x0 + (W - w) / 2.0,
+                            y0 + H - ring + (ring - h) / 2.0)
+                elif nb == 't':
+                    cand = (x0 + (W - w) / 2.0, y0 + (ring - h) / 2.0)
+                elif nb == 'r':
+                    cand = (x0 + W - ring + (ring - w) / 2.0,
+                            y0 + (H - h) / 2.0)
+                else:                       # 'l'
+                    cand = (x0 + (ring - w) / 2.0, y0 + (H - h) / 2.0)
+                if not _art_hits((cand[0], cand[1], w, h), segs):
+                    pl['x'], pl['y'] = cand
+                    break
+        out[it['id']] = places
+    return out

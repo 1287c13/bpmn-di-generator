@@ -3,8 +3,10 @@
 Только линии тока (sequence flow) — правила прототипа как есть: типы
 стрелок (rl/rt/tl/bl/rb/bb/tt), хендлы, ломаные, подпись; c/r — сетка шага 3
 с ролями по правилам прототипа (события и шлюзы берут дорожку первого
-входящего источника). Потоки сообщений и ассоциации на этом шаге не
-считаются и не рисуются.
+входящего источника). После разводки линий — развод артефактов с линиями
+(A14): артефакт, который пересекла линия, сдвигается в сторону (вдоль своей
+полосы кольца, а если места нет — в следующую полосу кольца по периметру).
+Потоки сообщений и ассоциации на этом шаге не считаются и не рисуются.
 
 Кадры ч/б: сетка двух тонов + элементы с артефактами (раскладка шага 3);
 стрелки появляются по одной в порядке XML. Финальный кадр — отдельным PNG
@@ -21,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bmlab import grid3
-from bmlab.arrows4 import route_sequence_flows
+from bmlab.arrows4 import resolve_artifacts, route_sequence_flows
 from bmlab.gifs import prepare_frames, save_gif
 from bmlab.model import Diagram
 from step3_gif import artifact_svg, element_svg
@@ -127,7 +129,7 @@ def svg_frame(state, plan):
         x0, x1 = xs[ci], xs[ci + 1]
         y0, y1 = ys[ri], ys[ri + 1]
         parts.append(element_svg(it, X((x0 + x1) / 2), Y((y0 + y1) / 2), s, k))
-        for place in grid3.artifact_rects(it, x0, y0, x1 - x0, y1 - y0):
+        for place in plan['art_places'].get(it['id'], ()):
             parts.append(artifact_svg(place['art'], X(place['x']),
                                       Y(place['y']), s, k))
     for fl in plan['seq_flows'][:state['n_seq']]:
@@ -150,11 +152,13 @@ def make_plan(grid, items, seq_flows, width=FW, margin=MARGIN):
     fh = int(round(final_h * scale + 2 * margin))
     slots = {it['id']: grid.slot(it['step'], it['branch'], it['role'])
              for it in items}
+    art_places = resolve_artifacts(grid, items, widths, heights,
+                                   {fl['id']: fl for fl in seq_flows})
     return {'scale': scale, 'fw': width, 'fh': fh, 'k': width / float(FW),
             'slots': slots, 'n_branches': grid.n_branches,
             'xs': xs, 'ys': ys, 'final_w': final_w, 'final_h': final_h,
             'order': grid3.placement_order(items),
-            'seq_flows': seq_flows}
+            'seq_flows': seq_flows, 'art_places': art_places}
 
 
 def build_states(seq_flows):
