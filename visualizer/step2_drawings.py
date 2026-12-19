@@ -335,24 +335,54 @@ def task_cell_elems(x1c, y1c, C):
     ax = x1c + 0.35 * C
     ay = y2c - R / 2
     out.append(_bracket(ax, ay, hw, hh))
-    # линии: sequence flow вправо; message flow — вниз (через конфликтный
-    # квадрат) и «Г» вверх-влево; ассоциация к артефакту — по прямой
-    out.append(ln(xin2, ecy, x2c + 0.06 * C, ecy, INK, 2.0) +
-               ahead(x2c + 0.06 * C, ecy, 1, 0))
-    band_b = ey2 + Lb / 2
-    x_out = xin2 - Lb / 2
-    # сообщение вниз — напротив конфликтного квадрата (не из центра стороны)
-    out.append(ln(x_out, ey2, x_out, y2c + 0.06 * C, INK, 2.0, '9 6') +
-               ahead(x_out, y2c + 0.06 * C, 0, 1))
+    # линии (модель линий — правка по разметке пользователя от 19.12.2026,
+    # см. readme «Шаг 2» и pseudocode 2c):
+    #   sequence flow — строго прямо, из середины стороны элемента: слева и
+    #     сверху — вход (стрелка у элемента), справа и снизу — выход;
+    #   message flow — по резерву линий: полосы над/под элементом идут во
+    #     всю ширину ячейки (выходы влево/вправо за боковые края), а по
+    #     створам конфликтных зон над концами элемента — выходы вверх/вниз
+    #     за верхний и нижний край; вход — теми же путями (показан в верхнем
+    #     левом и нижнем правом створах);
+    #   association — по прямой к артефакту.
+    outm = 0.06 * C
     band_t = yin1 + Lb / 2
-    out.append(pp('M %.1f %.1f L %.1f %.1f L %.1f %.1f'
-                  % (cx, ey1, cx, band_t, x1c - 0.06 * C, band_t),
-                  stroke=INK, sw=2.0, dash='9 6', marker='arr'))
+    band_b = ey2 + Lb / 2
+    stub_l = xin1 + Lb / 2
+    stub_r = xin2 - Lb / 2
+    # sequence flow: вход слева и сверху, выход справа и снизу
+    out.append(ln(x1c - outm, ecy, xin1, ecy, INK, 2.0) +
+               ahead(xin1, ecy, 1, 0))
+    out.append(ln(xin2, ecy, x2c + outm, ecy, INK, 2.0) +
+               ahead(x2c + outm, ecy, 1, 0))
+    out.append(ln(cx, y1c - outm, cx, ey1, INK, 2.0) +
+               ahead(cx, ey1, 0, 1))
+    out.append(ln(cx, ey2, cx, y2c + outm, INK, 2.0) +
+               ahead(cx, y2c + outm, 0, 1))
+    # message flow: полосы резерва линий — во всю ширину ячейки, выходы
+    # влево/вправо за боковые края
+    for band_y in (band_t, band_b):
+        out.append(ln(x1c - outm, band_y, x2c + outm, band_y, INK, 2.0,
+                      '9 6') +
+                   ahead(x1c - outm, band_y, -1, 0) +
+                   ahead(x2c + outm, band_y, 1, 0))
+    # створы конфликтных зон: вход сверху слева, выход вверх справа,
+    # выход вниз слева, вход снизу справа
+    out.append(ln(stub_l, y1c - outm, stub_l, ey1, INK, 2.0, '9 6') +
+               ahead(stub_l, ey1, 0, 1))
+    out.append(ln(stub_r, ey1, stub_r, y1c - outm, INK, 2.0, '9 6') +
+               ahead(stub_r, y1c - outm, 0, -1))
+    out.append(ln(stub_l, ey2, stub_l, y2c + outm, INK, 2.0, '9 6') +
+               ahead(stub_l, y2c + outm, 0, 1))
+    out.append(ln(stub_r, y2c + outm, stub_r, ey2, INK, 2.0, '9 6') +
+               ahead(stub_r, ey2, 0, -1))
+    # association к артефакту — по прямой
     out.append(ln(ax, ey2, ax, ay - hh - 3, INK, 1.8, '2.5 5'))
     return out, dict(x1c=x1c, y1c=y1c, C=C, x2c=x2c, y2c=y2c, R=R, Lb=Lb,
                      xin1=xin1, xin2=xin2, yin1=yin1, yin2=yin2,
                      ey1=ey1, ey2=ey2, ecy=ecy, cx=cx, ax=ax, ay=ay,
-                     band_t=band_t, band_b=band_b, x_out=x_out)
+                     band_t=band_t, band_b=band_b, stub_l=stub_l,
+                     stub_r=stub_r, outm=outm)
 
 
 def drawing_task_cell():
@@ -360,18 +390,18 @@ def drawing_task_cell():
     elems, g = task_cell_elems(x1c, y1c, C)
     out = list(elems)
     bx = 880.0
-    out.append(note(2, bx, 240, g['xin1'] + 90, g['yin1'] + 20,
+    out.append(note(2, bx, 240, g['stub_r'] + 18, g['band_t'],
                     'резерв линий — сообщения и ассоциации'))
     out.append(note(1, bx, 380, g['xin1'] + 48, g['ey1'] + 138,
                     'резерв элемента — контент задачи'))
     out.append(note(4, bx, 520, g['x2c'] + 0.035 * C, g['ecy'],
-                    'sequence flow — вправо, из центра стороны'))
+                    'sequence flow — прямо, из центра стороны'))
     out.append(note(3, bx, 660, g['x2c'] - g['R'] / 3, g['ecy'],
                     'резерв артефактов — сплошной периметр'))
     out.append(note(6, bx, 790, g['ax'], g['ey2'] + 44,
                     'association — по прямой к артефакту'))
-    out.append(note(5, bx, 900, g['x_out'] + 2, g['y2c'] + 14,
-                    'message flow — вниз и «Г» вверх-влево'))
+    out.append(note(5, bx, 900, g['stub_r'] + 2, g['y2c'] + 10,
+                    'message flow — по резерву линий'))
     out.append(caption(3, 'Внутренняя ячейка задачи', [
         'диагональный слот (b, b) изнутри: периметр — резерв артефактов, '
         'полосы над/под элементом — резерв линий (сообщения и ассоциации), '
