@@ -113,15 +113,20 @@ def svg_frame(geom, plan, items, msg_flows, n_msg, assoc_lines, n_assoc):
 def build_message_flows(diagram, boxes):
     """Линии сообщений: waypoints по правилам msg6 (порядок XML).
 
-    Подпись — у стрелки (конец линии), сбоку от последнего отрезка: над
-    стрелкой, если линия падает вниз, и под ней, если поднимается вверх.
+    Линии прокладываются по порядку XML; при наложении коридоров линия,
+    которая прокладывается второй, сдвигает свой уровень (см. msg6:
+    `message_route(..., avoid=...)`). Подпись — у стрелки (конец линии),
+    сбоку от последнего отрезка: над стрелкой, если линия падает вниз, и
+    под ней, если поднимается вверх.
     """
     out = []
+    routed = []
     for fid, mf in diagram.message_flows.items():
         src, tgt = mf['source'], mf['target']
         if src not in boxes or tgt not in boxes:
             continue
-        wps = msg6.message_route(src, tgt, boxes)
+        wps = msg6.message_route(src, tgt, boxes, avoid=routed)
+        routed.append(wps)
         dx = VISUAL_INDENT / 2.0
         if wps[-1][1] > wps[-2][1]:            # падение вниз (цель ниже)
             label = (wps[-1][0] + dx, wps[-1][1] - 20.0)

@@ -22,12 +22,21 @@ pseudocode/step-06-message-association.md. Опора — модель ячей�
 одной вертикали (цель строго под/над источником и того же размера) —
 отход в бок равен нулю, линия падает по прямой.
 
+Развод при наложении: линии сообщений прокладываются по порядку XML; если
+коридор (горизонтальный участок) новой линии накладывается на коридор уже
+проложенной (тот же уровень, перекрытие по x), уровень коридора сдвигается
+на шаг CONFLICT_SHIFT в сторону от источника (вниз для цели ниже, вверх для
+цели выше) — пока наложения нет (уровень при этом обязан быть чист по
+боксам).
+
 Ассоциация — прямая линия от контура элемента к контуру артефакта.
 """
 from . import grid3
 
 L = grid3.LINE_BAND             # L — полоса резерва линий (ширина створа)
 EPS = 1e-6
+CONFLICT_SHIFT = L              # шаг сдвига уровня коридора при наложении
+CONFLICT_TRIES = 16             # максимум шагов сдвига
 
 
 def stub_l(box):
@@ -76,10 +85,77 @@ def route_ports(src_id, tgt_id, boxes):
             stub_r(boxes[tgt_id]), ty + th, False)     # низ, справа
 
 
-def message_route(src_id, tgt_id, boxes):
+def _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
+    """Уровень коридора Y чист: вертикали источника/цели и горизонталь
+    не пересекают внутренности боксов."""
+    return (_v_clear(xs, ys0, Y, boxes, skip)
+            and _h_clear(xs, xt, Y, boxes, skip)
+            and _v_clear(xt, Y, yt, boxes, skip))
+
+
+def _h_segments(wps, eps=EPS):
+    """Горизонтальные (коридорные) отрезки ломаной."""
+    return [s for s in zip(wps, wps[1:])
+            if abs(s[0][1] - s[1][1]) <= eps and abs(s[0][0] - s[1][0]) > eps]
+
+
+def _corridor_conflict(wps, others, eps=EPS):
+    """Коридор новой линии накладывается на коридор уже проложенной:
+    тот же уровень и перекрытие по x."""
+    mine = _h_segments(wps, eps)
+    for ow in others:
+        for a in mine:
+            for b in _h_segments(ow, eps):
+                if abs(a[0][1] - b[0][1]) > eps:
+                    continue
+                lo = max(min(a[0][0], a[1][0]), min(b[0][0], b[1][0]))
+                hi = min(max(a[0][0], a[1][0]), max(b[0][0], b[1][0]))
+                if hi - lo > eps:
+                    return True
+    return False
+
+
+def _v_overlap(x, y0, y1, others, eps=EPS):
+    """Вертикаль x, y0..y1 перекрывается с вертикалью уже проложенной линии."""
+    lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+    for ow in others:
+        for a, b in zip(ow, ow[1:]):
+            if abs(a[0] - b[0]) > eps or abs(a[1] - b[1]) <= eps:
+                continue                      # не вертикаль
+            if abs(a[0] - x) > eps:
+                continue
+            olo, ohi = (a[1], b[1]) if a[1] <= b[1] else (b[1], a[1])
+            if min(hi, ohi) - max(lo, olo) > eps:
+                return True
+    return False
+
+
+def _nudge_verticals(wps, others, eps=EPS):
+    """Развод вертикалей: вертикаль новой линии, наложившаяся на вертикаль
+    уже проложенной, сдвигается на L/2 в пределах своего створа (от оси к
+    краю — к другому концу коридора)."""
+    if not others:
+        return wps
+    (xs, ys0), Y, (xt, yt) = wps[0], wps[1][1], wps[-1]
+    dx = L / 2.0 if xt > xs else -L / 2.0
+    x0, x1 = xs, xt
+    if _v_overlap(xs, ys0, Y, others, eps):
+        x0 = xs + dx
+    if _v_overlap(xt, Y, yt, others, eps):
+        x1 = xt - dx
+    if (x0, x1) == (xs, xt):
+        return wps
+    return [(x0, ys0), (x0, Y), (x1, Y), (x1, yt)]
+
+
+def message_route(src_id, tgt_id, boxes, avoid=()):
     """Трасса message flow: waypoints от створа источника к створу цели.
 
     boxes — {id: (x, y, w, h)} габариты элементов раскладки.
+    avoid — трассы уже проложенных линий сообщений (порядок XML): если
+    коридор новой линии накладывается на коридор уже проложенной, уровень
+    коридора сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для
+    цели ниже, вверх для цели выше) — пока наложения нет.
     """
     xs, ys0, xt, yt, down = route_ports(src_id, tgt_id, boxes)
     skip = (src_id, tgt_id)
@@ -87,38 +163,39 @@ def message_route(src_id, tgt_id, boxes):
         return [(xt, ys0), (xt, yt)]       # отход в бок = 0: падает по прямой
     if down:                                # цель ниже: падение сверху вниз
         cands = {ys0 + L / 2.0, yt - L / 2.0}
-        for bid, (bx, by, bw, bh) in boxes.items():
-            if bid in skip:
-                continue
-            if bx < xt < bx + bw and by + bh <= yt + EPS:
-                cands.add(by + bh + L / 2.0)   # полоса под препятствием
-        for Y in sorted(cands):
-            if Y < ys0 + L / 2.0 - EPS or Y > yt + EPS:
-                continue
-            if not _v_clear(xs, ys0, Y, boxes, skip):
-                continue
-            if not _h_clear(xs, xt, Y, boxes, skip):
-                continue
-            if not _v_clear(xt, Y, yt, boxes, skip):
-                continue
-            return [(xs, ys0), (xs, Y), (xt, Y), (xt, yt)]
     else:                                   # цель выше / на уровне
         cands = {ys0 - L / 2.0, yt + L / 2.0}
-        for bid, (bx, by, bw, bh) in boxes.items():
-            if bid in skip:
-                continue
-            if bx < xt < bx + bw and by >= yt - EPS:
+    for bid, (bx, by, bw, bh) in boxes.items():
+        if bid in skip:
+            continue
+        if bx < xt < bx + bw:
+            if down and by + bh <= yt + EPS:
+                cands.add(by + bh + L / 2.0)   # полоса под препятствием
+            elif (not down) and by >= yt - EPS:
                 cands.add(by - L / 2.0)        # полоса над препятствием
-        for Y in sorted(cands, reverse=True):
+    for Y in sorted(cands, reverse=not down):
+        if down:
+            if Y < ys0 + L / 2.0 - EPS or Y > yt + EPS:
+                continue
+        else:
             if Y > ys0 - L / 2.0 + EPS or Y < yt - EPS:
                 continue
-            if not _v_clear(xs, ys0, Y, boxes, skip):
+        if not _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
+            continue
+        wps = [(xs, ys0), (xs, Y), (xt, Y), (xt, yt)]
+        if not avoid or not _corridor_conflict(wps, avoid):
+            return _nudge_verticals(wps, avoid)
+        step = CONFLICT_SHIFT if down else -CONFLICT_SHIFT
+        for k in range(1, CONFLICT_TRIES + 1):
+            Y2 = Y + step * k
+            if (down and Y2 > yt + EPS) or ((not down) and Y2 < yt - EPS):
+                break
+            if not _level_clear(xs, ys0, xt, yt, Y2, boxes, skip):
                 continue
-            if not _h_clear(xs, xt, Y, boxes, skip):
-                continue
-            if not _v_clear(xt, Y, yt, boxes, skip):
-                continue
-            return [(xs, ys0), (xs, Y), (xt, Y), (xt, yt)]
+            wps2 = [(xs, ys0), (xs, Y2), (xt, Y2), (xt, yt)]
+            if not _corridor_conflict(wps2, avoid):
+                return _nudge_verticals(wps2, avoid)
+        return _nudge_verticals(wps, avoid)
     return [(xs, ys0), (xt, yt)]
 
 
