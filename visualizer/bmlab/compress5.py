@@ -360,25 +360,13 @@ def v_pass(state, log, info):
     return state, moved
 
 
-def collapse(state):
-    """Убрать пустые столбцы и строки: после стабилизации в них уже ничего
-    не попадёт — сетка сжимается вплотную к содержимому."""
-    used_c = sorted({c for c, r in state['pos'].values()})
-    used_r = sorted({r for c, r in state['pos'].values()})
-    cmap = {c: i for i, c in enumerate(used_c)}
-    rmap = {r: i for i, r in enumerate(used_r)}
-    out = dict(state)
-    out['widths'] = [state['widths'][c] for c in used_c]
-    out['heights'] = [state['heights'][r] for r in used_r]
-    out['pos'] = {eid: (cmap[c], rmap[r])
-                  for eid, (c, r) in state['pos'].items()}
-    return out
-
-
-def compress(state, log=None, collapse_empties=True):
+def compress(state, log=None):
     """Сжатие: H-проходы до стабилизации, V-проходы до стабилизации, ... —
-    пока очередная пара (V + H) не даст ни одного сдвига; затем пустые
-    столбцы и строки убираются (`collapse`)."""
+    пока очередная пара (V + H) не даст ни одного сдвига.
+
+    Столбцы и строки не удаляются (никакой свёртки таблицы): только
+    сдвиги элементов — пустые полосы остаются коридорами g.
+    """
     if log is None:
         log = []
     pass_no = 0
@@ -400,6 +388,4 @@ def compress(state, log=None, collapse_empties=True):
                 break
         if not any(e['steps'] for e in log[n0:]):  # пара (V + H) пустая
             break
-    if collapse_empties:
-        state = collapse(state)
     return state, log
