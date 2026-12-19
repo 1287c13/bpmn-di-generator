@@ -1,0 +1,314 @@
+"""Шаг 5: сжатие раскладки — новый алгоритм (не прототип).
+
+После расчёта линий (шаг 4) схема сжимается двумя проходами: горизонтальным
+и вертикальным. Горизонтальный проход: строки таблицы сверху вниз, в строке
+ячейки второго уровня слева направо; если в ячейке есть элемент — он
+сдвигается на одну колонку левее, если это возможно, и так до первой
+неудачи; по итогам анализа сдвигаем элемент на последний удавшийся сдвиг.
+Вертикальный проход — то же самое по столбцам (сверху вниз).
+
+Сдвиг возможен, если после него (с пересчётом размеров столбцов/строк сетки
+по новому составу) схема остаётся корректной:
+
+  * боксы элементов не пересекаются;
+  * ни один отрезок ломаной не пересекает внутренность бокса элемента;
+  * стрелки, связанные со сдвигаемым элементом, меняются только в точке
+    крепления к нему: пространственная ориентация отрезков ломаной
+    сохраняется; если последний отрезок стал нулевым — он убирается.
+
+Геометрия стрелок восстанавливается из замороженного на шаге 4 типа
+(`rl`/`bl`/`tl`/`rb`/`rt`/`bb`/`tt`): формула ломаной — та же, что в
+`arrows4.route_sequence_flows` (хендлы сторон бокса), поэтому при сдвиге
+элемента едет только его точка крепления.
+
+Порядок: горизонтальный проход повторяется до стабилизации (до=после),
+затем вертикальный — до стабилизации; затем снова горизонтальный и
+вертикальный; остановка — когда очередная пара (вертикаль + горизонталь)
+не дала ни одного сдвига.
+"""
+from . import grid3
+from .arrows4 import VISUAL_INDENT
+
+EPS = 1e-6
+MIN_SIZE = grid3.CORRIDOR_MIN         # g — пустой коридор
+
+
+# --- геометрия: боксы, хендлы, ломаные по типу ------------------------------
+
+def _handle(box, side):
+    """Хендл — середина стороны бокса (как arrows4.handle)."""
+    x, y, w, h = box
+    if side == 'r':
+        return (x + w, y + h / 2.0)
+    if side == 'l':
+        return (x, y + h / 2.0)
+    if side == 'b':
+        return (x + w / 2.0, y + h)
+    return (x + w / 2.0, y)          # 't'
+
+
+def _waypoints(fd, boxes, ys, pos):
+    """Ломаная стрелки по замороженному типу (формулы A8-A9).
+
+    Нулевые отрезки (совпавшие соседние точки) убираются: если последний
+    отрезок стал равен нулю — он просто исчезает.
+    """
+    src, tgt = boxes[fd['src']], boxes[fd['tgt']]
+    t = fd['type']
+    first = _handle(src, t[0])
+    last = _handle(tgt, t[1])
+    if t in ('bl', 'tl'):
+        wps = [first, (first[0], last[1]), last]
+    elif t in ('rb', 'rt'):
+        wps = [first, (last[0], first[1]), last]
+    elif t == 'bb':
+        lower = max(pos[fd['src']][1], pos[fd['tgt']][1])
+        yb = ys[lower + 1]                        # низ нижней из строк
+        wps = [first, (first[0], yb), (last[0], yb), last]
+    else:                                          # rl, tt
+        wps = [first, last]
+    out = [wps[0]]
+    for p in wps[1:]:
+        if abs(p[0] - out[-1][0]) < EPS and abs(p[1] - out[-1][1]) < EPS:
+            continue                               # нулевой отрезок
+        out.append(p)
+    return out
+
+
+def _seg_orient(p, q):
+    """Ориентация отрезка: 'h', 'v', None (точка) или 'd' (диагональ)."""
+    if abs(p[1] - q[1]) < EPS:
+        return None if abs(p[0] - q[0]) < EPS else 'h'
+    if abs(p[0] - q[0]) < EPS:
+        return 'v'
+    return 'd'
+
+
+def _rects_overlap(a, b, eps=EPS):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return (ax + eps < bx + bw and bx + eps < ax + aw and
+            ay + eps < by + bh and by + eps < ay + ah)
+
+
+def _seg_hits_rect(p, q, rect, eps=EPS):
+    """Отрезок пересекает внутренность прямоугольника (x, y, w, h).
+
+    Отрезки только осевые, поэтому bbox-тест точен; конец на границе
+    (точка крепления на стороне бокса) внутренность не задевает.
+    """
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x + eps, y + eps, x + w - eps, y + h - eps
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
+
+
+
+# --- состояние раскладки ----------------------------------------------------
+
+def derive(state):
+    """Боксы элементов и ломаные стрелок по текущей сетке (чистая функция)."""
+    xs = grid3.offsets(state['widths'])
+    ys = grid3.offsets(state['heights'])
+    boxes = {}
+    for it in state['items']:
+        ci, ri = state['pos'][it['id']]
+        cx = (xs[ci] + xs[ci + 1]) / 2.0
+        cy = (ys[ri] + ys[ri + 1]) / 2.0
+        boxes[it['id']] = (cx - it['w'] / 2.0, cy - it['h'] / 2.0,
+                           it['w'], it['h'])
+    flows = []
+    for fd in state['flow_defs']:
+        wps = _waypoints(fd, boxes, ys, state['pos'])
+        flows.append({
+            'id': fd['id'], 'kind': 'sequence', 'waypoints': wps,
+            'label': (wps[0][0] + VISUAL_INDENT / 2.0,
+                      wps[0][1] + VISUAL_INDENT / 2.0),
+            'name': fd['name'], 'type': fd['type'],
+        })
+    return boxes, flows
+
+
+def valid(state, boxes, flows):
+    """Схема корректна: ориентации отрезков, боксы, пересечения стрелок."""
+    for fd, fl in zip(state['flow_defs'], flows):
+        wps = fl['waypoints']
+        pat = []
+        for p, q in zip(wps, wps[1:]):
+            o = _seg_orient(p, q)
+            if o in (None, 'd'):
+                return False
+            pat.append(o)
+        base = fd['orient']
+        if pat != base and pat != base[:-1]:
+            return False                # последний отрезок мог схлопнуться
+    ids = list(boxes)
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            if _rects_overlap(boxes[ids[i]], boxes[ids[j]]):
+                return False
+    for fl in flows:
+        wps = fl['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            for box in boxes.values():
+                if _seg_hits_rect(p, q, box):
+                    return False
+    return True
+
+
+def build_state(grid, items, diagram, flows, widths, heights):
+    """Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки."""
+    pos = {}
+    for it in items:
+        pos[it['id']] = grid.slot(it['step'], it['branch'], it['role'])
+    req = {}
+    for it in items:
+        req[it['id']] = grid3.required_cell(it)
+    flow_defs = []
+    for fid, fl in flows.items():          # порядок XML
+        f = diagram.flows[fid]
+        base = []
+        wps = fl['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            o = _seg_orient(p, q)
+            if o is not None:
+                base.append(o)
+        flow_defs.append({
+            'id': fid, 'type': fl['type'], 'src': f['source'],
+            'tgt': f['target'], 'name': fl.get('name', ''), 'orient': base,
+        })
+    return {
+        'items': items, 'req': req, 'flow_defs': flow_defs,
+        'widths': list(widths), 'heights': list(heights), 'pos': pos,
+    }
+
+
+# --- пробный сдвиг на один шаг ----------------------------------------------
+
+def _recalc(sizes, pos, req, axis, changed):
+    """Пересчёт размеров затронутых полос (столбцов или строк) по составу."""
+    out = list(sizes)
+    idx = 0 if axis == 'h' else 1
+    for k in changed:
+        out[k] = MIN_SIZE
+    for iid, cell in pos.items():
+        if cell[idx] in changed:
+            out[cell[idx]] = max(out[cell[idx]], req[iid][idx])
+    return out
+
+
+def try_step(state, eid, axis):
+    """Пробный сдвиг элемента на одну колонку левее ('h') / строку выше ('v').
+
+    Возвращает новое состояние (с пересчитанной сеткой), если после сдвига
+    схема корректна, иначе None.
+    """
+    ci, ri = state['pos'][eid]
+    if axis == 'h':
+        if ci == 0:
+            return None
+        new_pos = (ci - 1, ri)
+        changed = (ci - 1, ci)
+    else:
+        if ri == 0:
+            return None
+        new_pos = (ci, ri - 1)
+        changed = (ri - 1, ri)
+    pos = dict(state['pos'])
+    pos[eid] = new_pos
+    nxt = dict(state)
+    nxt['pos'] = pos
+    if axis == 'h':
+        nxt['widths'] = _recalc(state['widths'], pos, state['req'], 'h',
+                                changed)
+    else:
+        nxt['heights'] = _recalc(state['heights'], pos, state['req'], 'v',
+                                 changed)
+    boxes, flows = derive(nxt)
+    if not valid(nxt, boxes, flows):
+        return None
+    return nxt
+
+
+def _elem_at(state, ci, ri):
+    for iid, cell in state['pos'].items():
+        if cell == (ci, ri):
+            return iid
+    return None
+
+
+# --- проходы ----------------------------------------------------------------
+
+def h_pass(state, log, phase):
+    """Горизонтальный проход: строки сверху вниз, ячейки слева направо."""
+    changed = 0
+    for ri in range(len(state['heights'])):
+        for ci in range(len(state['widths'])):
+            eid = _elem_at(state, ci, ri)
+            if eid is None:
+                continue
+            trial = state
+            steps = 0
+            while True:
+                nxt = try_step(trial, eid, 'h')
+                if nxt is None:
+                    break
+                trial = nxt
+                steps += 1
+            if steps:
+                log.append({'el': eid, 'axis': 'h', 'steps': steps,
+                            'from': state['pos'][eid],
+                            'to': trial['pos'][eid], 'phase': phase,
+                            'state': trial})
+                state = trial
+                changed += 1
+    return state, changed
+
+
+def v_pass(state, log, phase):
+    """Вертикальный проход: столбцы слева направо, ячейки сверху вниз."""
+    changed = 0
+    for ci in range(len(state['widths'])):
+        for ri in range(len(state['heights'])):
+            eid = _elem_at(state, ci, ri)
+            if eid is None:
+                continue
+            trial = state
+            steps = 0
+            while True:
+                nxt = try_step(trial, eid, 'v')
+                if nxt is None:
+                    break
+                trial = nxt
+                steps += 1
+            if steps:
+                log.append({'el': eid, 'axis': 'v', 'steps': steps,
+                            'from': state['pos'][eid],
+                            'to': trial['pos'][eid], 'phase': phase,
+                            'state': trial})
+                state = trial
+                changed += 1
+    return state, changed
+
+
+def compress(state, log=None):
+    """Сжатие: H-проходы до стабилизации, V-проходы до стабилизации, ... —
+    пока очередная пара (V + H) не даст нуля сдвигов."""
+    if log is None:
+        log = []
+    phase = 0
+    while True:
+        phase += 1
+        round_shifts = len(log)
+        while True:                        # горизонталь до стабилизации
+            state, ch = h_pass(state, log, ('h', phase))
+            if not ch:
+                break
+        while True:                        # вертикаль до стабилизации
+            state, ch = v_pass(state, log, ('v', phase))
+            if not ch:
+                break
+        if len(log) == round_shifts:       # пара (V + H) ничего не дала
+            break
+    return state, log

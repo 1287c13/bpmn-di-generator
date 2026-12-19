@@ -138,10 +138,12 @@ def _art_hits(rect, segs):
     return any(_seg_crosses_rect(p, q, rect) for p, q in segs)
 
 
-def resolve_artifacts(grid, items, widths, heights, flows):
+def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
     """A14: развод артефактов с линиями — линия пересекла, артефакт в сторону.
 
     Артефакт лежит в полосе кольца своей ячейки (`grid3.artifact_rects`).
+    `slots` — {id элемента: (ci, ri)}: слоты после сжатия (шаг 5), если
+    геометрия уже не совпадает с сеткой шага 3; по умолчанию — grid.slot.
     После расчёта линий для каждого артефакта:
       1) если ни один сегмент линии не пересекает его габарит — остаётся;
       2) иначе сдвигается вдоль своей полосы (горизонтальный — по x,
@@ -166,7 +168,10 @@ def resolve_artifacts(grid, items, widths, heights, flows):
     gap = max(grid3.LINE_BAND, grid3.ARTIFACT_GAP)
     out = {}
     for it in items:
-        ci, ri = grid.slot(it['step'], it['branch'], it['role'])
+        if slots is not None:
+            ci, ri = slots[it['id']]
+        else:
+            ci, ri = grid.slot(it['step'], it['branch'], it['role'])
         x0, y0 = xs[ci], ys[ri]
         W, H = xs[ci + 1] - x0, ys[ri + 1] - y0
         places = grid3.artifact_rects(it, x0, y0, W, H)
