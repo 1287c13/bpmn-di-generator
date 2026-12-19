@@ -208,6 +208,28 @@ def _message_waypoints(src, tgt, grid, widths, heights, path, exit_dir,
     tx, ty, tw, th = element_box(tgt, grid, widths, heights)
     tcx, tcy = tx + tw / 2.0, ty + th / 2.0
 
+    if len(path) == 1:
+        # стартовая клетка канала — она же цель (цель вплотную: клетка под
+        # или слева от источника): выходим и входим через общую границу
+        if exit_dir == 'd':
+            x_out_s = scx + sw / 2.0 - BAND / 2.0
+            x_out_t = tcx + tw / 2.0 - BAND / 2.0
+            yb = ys[path[0][1]]                # верх цели = низ источника
+            pts = [(x_out_s, scy + sh / 2.0), (x_out_s, yb)]
+            if abs(x_out_t - x_out_s) > 1e-9:
+                pts.append((x_out_t, yb))
+            pts.append((x_out_t, tcy - th / 2.0))
+            return pts
+        y_band_s = scy - sh / 2.0 - BAND / 2.0
+        y_band_t = tcy - th / 2.0 - BAND / 2.0
+        xb = xs[path[0][0] + 1]                # право цели = лево источника
+        pts = [(scx, scy - sh / 2.0), (scx, y_band_s), (xb, y_band_s)]
+        if abs(y_band_t - y_band_s) > 1e-9:
+            pts.append((xb, y_band_t))
+        pts.append((tcx, y_band_t))
+        pts.append((tcx, tcy - th / 2.0))
+        return pts
+
     pts = []
     if exit_dir == 'd':
         # B3 «вниз»: из низа резерва по вертикальной конфликтной полосе
