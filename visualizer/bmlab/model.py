@@ -35,7 +35,6 @@ class Diagram:
         root = ET.fromstring(xml_text)
         self.nodes = {}
         self.flows = {}
-        self.message_flows = {}
         self.lanes = []
         self.associations = {}
         self.artifacts = {}
@@ -101,15 +100,6 @@ class Diagram:
                         })
 
         walk(process, None)
-        for collab in root.findall('bpmn:collaboration', NS):
-            for mf in collab.findall('bpmn:messageFlow', NS):
-                mid = mf.get('id')
-                self.message_flows[mid] = {
-                    'id': mid,
-                    'name': mf.get('name') or '',
-                    'source': mf.get('sourceRef'),
-                    'target': mf.get('targetRef'),
-                }
         self.lane_ids = {lane['id'] for lane in self.lanes}
         self._node_lane = {}
         for idx, lane in enumerate(self.lanes):

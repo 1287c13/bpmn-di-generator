@@ -1,16 +1,14 @@
 """Шаг 4: маршруты стрелок — GIF на examples/1.
 
-Линии тока (sequence flow) — правила прототипа как есть (реестр A):
-типы стрелок (rl/rt/tl/bl/rb/bb/tt), хендлы, ломаные, подпись.
-Потоки сообщений (message flow) — новые правила (реестр B): ортогональный
-путь по каналам сетки (оси строк/столбцов), выход «вниз» / «Г» вверх-влево,
-вход зеркально; занятые слоты — препятствия.
-Сдвиги прототипа (A11) не выполняются: сетка шага 3 плотная (см. arrows4).
-Ассоциации (C) — после всей автораскладки, на этом этапе не рисуются.
+Только линии тока (sequence flow) — правила прототипа как есть: типы
+стрелок (rl/rt/tl/bl/rb/bb/tt), хендлы, ломаные, подпись; c/r — сетка шага 3
+с ролями по правилам прототипа (события и шлюзы берут дорожку первого
+входящего источника). Потоки сообщений и ассоциации на этом шаге не
+считаются и не рисуются.
 
 Кадры ч/б: сетка двух тонов + элементы с артефактами (раскладка шага 3);
-стрелки появляются по одной в порядке XML (сначала sequence flow, затем
-message flow — пунктиром). Финальный кадр — отдельным PNG в 2x разрешении.
+стрелки появляются по одной в порядке XML. Финальный кадр — отдельным PNG
+в 2x разрешении.
 """
 import math
 import os
@@ -23,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bmlab import grid3
-from bmlab.arrows4 import route_message_flows, route_sequence_flows
+from bmlab.arrows4 import route_sequence_flows
 from bmlab.gifs import prepare_frames, save_gif
 from bmlab.model import Diagram
 from step3_gif import artifact_svg, element_svg
@@ -134,15 +132,13 @@ def svg_frame(state, plan):
                                       Y(place['y']), s, k))
     for fl in plan['seq_flows'][:state['n_seq']]:
         parts.append(flow_svg(fl, X, Y, s, k))
-    for fl in plan['msg_flows'][:state['n_msg']]:
-        parts.append(flow_svg(fl, X, Y, s, k))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
             'viewBox="0 0 %d %d"><rect x="0" y="0" width="%d" height="%d" '
             'fill="#FFFFFF"/>%s</svg>'
             % (fw, fh, fw, fh, fw, fh, ''.join(parts)))
 
 
-def make_plan(grid, items, seq_flows, msg_flows, width=FW, margin=MARGIN):
+def make_plan(grid, items, seq_flows, width=FW, margin=MARGIN):
     """Масштаб/размер кадра по финальной геометрии + слоты и стрелки."""
     widths, heights = list(grid.widths), list(grid.heights)
     for item in grid3.placement_order(items):
@@ -158,16 +154,14 @@ def make_plan(grid, items, seq_flows, msg_flows, width=FW, margin=MARGIN):
             'slots': slots, 'n_branches': grid.n_branches,
             'xs': xs, 'ys': ys, 'final_w': final_w, 'final_h': final_h,
             'order': grid3.placement_order(items),
-            'seq_flows': seq_flows, 'msg_flows': msg_flows}
+            'seq_flows': seq_flows}
 
 
-def build_states(seq_flows, msg_flows):
-    """Кадры: раскладка шага 3 → стрелки sequence flow → message flow."""
-    states = [{'n_seq': 0, 'n_msg': 0}]
+def build_states(seq_flows):
+    """Кадры: раскладка шага 3 → стрелки sequence flow по одной."""
+    states = [{'n_seq': 0}]
     for i in range(1, len(seq_flows) + 1):
-        states.append({'n_seq': i, 'n_msg': 0})
-    for j in range(1, len(msg_flows) + 1):
-        states.append({'n_seq': len(seq_flows), 'n_msg': j})
+        states.append({'n_seq': i})
     durations = [START_HOLD] + [STEP_HOLD] * (len(states) - 1)
     durations[-1] += END_HOLD        # финальный кадр держится дольше
     return states, durations
@@ -227,17 +221,13 @@ def shoot_frames(svgs, fh, fw=FW, out_dir=None):
 def probe(plan):
     """Печать модели шага 4 (для сверки, без рендера)."""
     from collections import Counter
-    seq, msg = plan['seq_flows'], plan['msg_flows']
-    print('elements: %d, sequence flows: %d, message flows: %d'
-          % (len(plan['order']), len(seq), len(msg)))
+    seq = plan['seq_flows']
+    print('elements: %d, sequence flows: %d'
+          % (len(plan['order']), len(seq)))
     print('final geometry: %.0f x %.0f (scale %.4f, frame %d x %d)'
           % (plan['final_w'], plan['final_h'], plan['scale'], FW, plan['fh']))
     print('sequence types:', dict(Counter(fl['type'] for fl in seq)))
     for fl in seq:
-        print('%-14s %-3s %s' % (fl['id'], fl['type'],
-                                 ' '.join('(%.0f,%.0f)' % p
-                                          for p in fl['waypoints'])))
-    for fl in msg:
         print('%-14s %-3s %s' % (fl['id'], fl['type'],
                                  ' '.join('(%.0f,%.0f)' % p
                                           for p in fl['waypoints'])))
@@ -249,19 +239,18 @@ def build_flows(diagram, grid, items):
     for item in grid3.placement_order(items):
         widths, heights = grid3.place(grid, item, widths, heights)
     seq = route_sequence_flows(diagram, grid, items, widths, heights)
-    msg = route_message_flows(diagram, grid, items, widths, heights)
-    return [seq[k] for k in seq], [msg[k] for k in msg]
+    return [seq[k] for k in seq]
 
 
 def main(probe_only=False):
     diagram = Diagram(path=EX1)
     grid, items = grid3.build_network(diagram)
-    seq_flows, msg_flows = build_flows(diagram, grid, items)
-    plan = make_plan(grid, items, seq_flows, msg_flows)
+    seq_flows = build_flows(diagram, grid, items)
+    plan = make_plan(grid, items, seq_flows)
     if probe_only:
         probe(plan)
         return
-    states, durations = build_states(seq_flows, msg_flows)
+    states, durations = build_states(seq_flows)
     svgs = [svg_frame(st, plan) for st in states]
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
@@ -271,7 +260,7 @@ def main(probe_only=False):
                    colors=32)
     # финальный кадр — отдельным PNG в повышенном разрешении (PNG_FW)
     kpng = PNG_FW / float(FW)
-    hi_plan = make_plan(grid, items, seq_flows, msg_flows, width=PNG_FW,
+    hi_plan = make_plan(grid, items, seq_flows, width=PNG_FW,
                         margin=MARGIN * kpng)
     hi_path = shoot_frames([svg_frame(states[-1], hi_plan)], hi_plan['fh'],
                            hi_plan['fw'], WORK / 'png')[0]

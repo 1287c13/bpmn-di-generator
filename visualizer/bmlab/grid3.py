@@ -2,7 +2,9 @@
 
 Опирается на правила шагов 1–2 (readme, pseudocode/):
   * у элемента структуры есть ветка (branch) и шаг (step) — псевдокод шага 1;
-  * роль (role) — дорожка laneSet, в которой перечислен элемент;
+  * роль (role) — дорожка laneSet, в которой перечислен элемент; события и
+    шлюзы берут дорожку первого входящего источника, если его ветка
+    совпадает с веткой элемента (как в calc_grid_sizes прототипа);
   * сеть — глобальная сетка: столбцы (шаг s, ветка b) × строки (роль r,
     ветка b); число веток n — максимум по структуре; столбцы/строки общие
     для всех тайлов, поэтому коридоры стыкуются и идут сквозь всю сеть;
@@ -170,6 +172,38 @@ def role_of(diagram, eid):
     return None if idx is None else idx + 1
 
 
+def assign_roles(diagram, elems, branch):
+    """Роли (дорожки) элементов структуры — по правилам прототипа.
+
+    База — дорожка laneSet, в которой элемент перечислен (flowNodeRef).
+    **События и шлюзы переназначаются** (calc_grid_sizes прототипа, флаги
+    change_event_lanes / change_closing_gateways_lanes): если у элемента,
+    чей тег содержит 'Event' или 'Gateway', есть входящие связи и его ветка
+    совпадает с веткой ПЕРВОГО входящего источника (<bpmn:incoming> в
+    порядке XML), роль = роль этого источника (из кэша — если источник сам
+    переназначен, — иначе его дорожка laneSet); значение кэшируется и
+    передаётся дальше по цепочке (например, ?11 → ?12 → ... или ?6 → Ev_4).
+    Иначе — своя дорожка laneSet. Элементы обходятся в порядке XML.
+    """
+    cache = {}
+    roles = {}
+    for eid in elems:                      # порядок XML
+        node = diagram.nodes[eid]
+        base = role_of(diagram, eid)
+        role = base
+        if 'Event' in node['tag'] or 'Gateway' in node['tag']:
+            srcs = [diagram.flows[f]['source'] for f in node['incoming']
+                    if f in diagram.flows]
+            if srcs and branch.get(eid) is not None \
+                    and branch.get(eid) == branch.get(srcs[0]):
+                src_role = cache.get(srcs[0]) or role_of(diagram, srcs[0])
+                if src_role is not None:
+                    role = src_role
+                    cache[eid] = role
+        roles[eid] = role
+    return roles
+
+
 def artifact_size(diagram, aid):
     """Габарит артефакта (форма ∪ подпись) из DI-слоя — для кольца резерва."""
     b = diagram.di_shapes[aid]
@@ -277,6 +311,7 @@ def build_network(diagram, sp_id=None):
     elems = structure_elements(diagram, sp_id)
     branch = assign_branches(diagram, elems)
     step = assign_steps(diagram, elems)
+    roles = assign_roles(diagram, elems, branch)
     artifacts = element_artifacts(diagram, elems)
     items = []
     for xml_idx, eid in enumerate(elems):
@@ -294,7 +329,7 @@ def build_network(diagram, sp_id=None):
             'tag': diagram.nodes[eid]['tag'],
             'branch': branch[eid],
             'step': step[eid],
-            'role': role_of(diagram, eid),
+            'role': roles[eid],
             'w': size['w'], 'h': size['h'],     # габарит: форма + подпись
             'shape': size['shape'],
             'label': label,
