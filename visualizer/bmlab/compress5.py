@@ -47,14 +47,41 @@ def _handle(box, side):
     return (x + w / 2.0, y)          # 't'
 
 
-def _waypoints(fd, boxes, ys, pos):
-    """Ломаная стрелки по замороженному типу (формулы A8-A9).
+def flow_type(fd, pos):
+    """Тип стрелки — лестница A6 по текущим c/r (как шаг 4, по прототипу).
+
+    Тип не заморожен: при сдвиге взаимное положение концов меняется, и
+    стрелка берёт каноническую форму для нового положения (пример:
+    `?10 → Task_9` после подъёма Task_9 в одну строку со шлюзом — уже
+    `rl`, а не `bl`: `bl` уводил бы вертикаль вверх внутрь бокса шлюза).
+    """
+    cs, rs = pos[fd['src']]
+    ct, rt = pos[fd['tgt']]
+    right = cs < ct
+    down = rs < rt
+    up = rs > rt
+    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
+        return 'bl'
+    if right and down:
+        return 'rt'
+    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
+        return 'rb'
+    if right and up:
+        return 'tl'
+    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
+        return 'bb'
+    if not right:
+        return 'tt'
+    return 'rl'
+
+
+def _waypoints(fd, t, boxes, ys, pos):
+    """Ломаная стрелки типа t (формулы A8-A9); t — из flow_type.
 
     Нулевые отрезки (совпавшие соседние точки) убираются: если последний
     отрезок стал равен нулю — он просто исчезает.
     """
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
-    t = fd['type']
     first = _handle(src, t[0])
     last = _handle(tgt, t[1])
     if t in ('bl', 'tl'):
@@ -108,7 +135,11 @@ def _seg_hits_rect(p, q, rect, eps=EPS):
 # --- состояние раскладки ----------------------------------------------------
 
 def derive(state):
-    """Боксы элементов и ломаные стрелок по текущей сетке (чистая функция)."""
+    """Боксы элементов и ломаные стрелок по текущей сетке (чистая функция).
+
+    Тип каждой стрелки — лестница A6 по текущим c/r (flow_type); на
+    исходной раскладке он совпадает с типом шага 4.
+    """
     xs = grid3.offsets(state['widths'])
     ys = grid3.offsets(state['heights'])
     boxes = {}
@@ -120,29 +151,27 @@ def derive(state):
                            it['w'], it['h'])
     flows = []
     for fd in state['flow_defs']:
-        wps = _waypoints(fd, boxes, ys, state['pos'])
+        t = flow_type(fd, state['pos'])
+        wps = _waypoints(fd, t, boxes, ys, state['pos'])
         flows.append({
             'id': fd['id'], 'kind': 'sequence', 'waypoints': wps,
             'label': (wps[0][0] + VISUAL_INDENT / 2.0,
                       wps[0][1] + VISUAL_INDENT / 2.0),
-            'name': fd['name'], 'type': fd['type'],
+            'name': fd['name'], 'type': t,
         })
     return boxes, flows
 
 
 def valid(state, boxes, flows):
-    """Схема корректна: ориентации отрезков, боксы, пересечения стрелок."""
-    for fd, fl in zip(state['flow_defs'], flows):
+    """Схема корректна: отрезки только осевые (без диагоналей), боксы
+    элементов не пересекаются, ни один отрезок не пересекает внутренность
+    бокса элемента."""
+    for fl in flows:
         wps = fl['waypoints']
-        pat = []
         for p, q in zip(wps, wps[1:]):
             o = _seg_orient(p, q)
             if o in (None, 'd'):
-                return False
-            pat.append(o)
-        base = fd['orient']
-        if pat != base and pat != base[:-1]:
-            return False                # последний отрезок мог схлопнуться
+                return False            # нулевой/диагональный отрезок
     ids = list(boxes)
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
@@ -158,29 +187,39 @@ def valid(state, boxes, flows):
 
 
 def build_state(grid, items, diagram, flows, widths, heights):
-    """Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки."""
+    """Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки.
+
+    В flow_defs — входы лестницы A6: шлюз ли конец (`gw_*`) и его первая
+    исходящая связь (`first_*`, «верхняя ветка»).
+    """
     pos = {}
     for it in items:
         pos[it['id']] = grid.slot(it['step'], it['branch'], it['role'])
     req = {}
     for it in items:
         req[it['id']] = grid3.required_cell(it)
+    # дорожка (роль) элемента: верхняя строка её диапазона — выше сдвиг
+    # запрещён (элемент не может поменять дорожку)
+    role_top = {}
+    for it in items:
+        role_top[it['id']] = grid.row_index[(it['role'], 1)]
     flow_defs = []
     for fid, fl in flows.items():          # порядок XML
         f = diagram.flows[fid]
-        base = []
-        wps = fl['waypoints']
-        for p, q in zip(wps, wps[1:]):
-            o = _seg_orient(p, q)
-            if o is not None:
-                base.append(o)
+        src, tgt = f['source'], f['target']
+        outs_s = diagram.nodes[src]['outgoing']
+        outs_t = diagram.nodes[tgt]['outgoing']
         flow_defs.append({
-            'id': fid, 'type': fl['type'], 'src': f['source'],
-            'tgt': f['target'], 'name': fl.get('name', ''), 'orient': base,
+            'id': fid, 'type': fl['type'], 'src': src, 'tgt': tgt,
+            'name': fl.get('name', ''),
+            'gw_src': 'Gateway' in src, 'gw_tgt': 'Gateway' in tgt,
+            'first_src': outs_s[0] if outs_s else None,
+            'first_tgt': outs_t[0] if outs_t else None,
         })
     return {
         'items': items, 'req': req, 'flow_defs': flow_defs,
         'widths': list(widths), 'heights': list(heights), 'pos': pos,
+        'role_top': role_top,
     }
 
 
@@ -201,6 +240,9 @@ def _recalc(sizes, pos, req, axis, changed):
 def try_step(state, eid, axis):
     """Пробный сдвиг элемента на одну колонку левее ('h') / строку выше ('v').
 
+    По вертикали элемент не выходит из своей дорожки (роли): выше верхней
+    строки диапазона роли — нельзя (элемент не меняет дорожку).
+
     Возвращает новое состояние (с пересчитанной сеткой), если после сдвига
     схема корректна, иначе None.
     """
@@ -211,7 +253,7 @@ def try_step(state, eid, axis):
         new_pos = (ci - 1, ri)
         changed = (ci - 1, ci)
     else:
-        if ri == 0:
+        if ri == 0 or ri - 1 < state['role_top'][eid]:
             return None
         new_pos = (ci, ri - 1)
         changed = (ri - 1, ri)
@@ -254,20 +296,38 @@ def _analyze(state, eid, ci, ri, axis, log, info):
             break
         trial = nxt
         steps += 1
-    log.append({'el': eid, 'axis': axis, 'from': (ci, ri),
+    log.append({'el': eid, 'axis': axis, 'cell': (ci, ri), 'from': (ci, ri),
                 'to': trial['pos'][eid], 'steps': steps,
                 'pass': info['pass'], 'round': info['round'],
                 'state': trial if steps else None})
     return trial, steps
 
 
+def _scan(log, ci, ri, axis, info):
+    """Пустая ячейка, которую проходит скан (без элемента) — для анимации."""
+    log.append({'el': None, 'axis': axis, 'cell': (ci, ri), 'steps': 0,
+                'pass': info['pass'], 'round': info['round']})
+
+
 def h_pass(state, log, info):
-    """Горизонтальный проход: строки сверху вниз, ячейки слева направо."""
+    """Горизонтальный проход: строки сверху вниз, ячейки слева направо.
+
+    Скан в строке идёт по широким столбцам (мелкие коридоры g не
+    выделяются) от первого элемента строки до последнего; в журнал
+    попадает каждая такая ячейка — пустая (скан) и с элементом (анализ).
+    """
     moved = 0
     for ri in range(len(state['heights'])):
-        for ci in range(len(state['widths'])):
+        cols = [c for c, r in state['pos'].values() if r == ri]
+        if not cols:
+            continue                         # пустая строка — скан пропускает
+        lo, hi = min(cols), max(cols)
+        for ci in range(lo, hi + 1):
+            if state['widths'][ci] <= MIN_SIZE:
+                continue                     # мелкий столбец не выделяем
             eid = _elem_at(state, ci, ri)
             if eid is None:
+                _scan(log, ci, ri, 'h', info)
                 continue
             state, steps = _analyze(state, eid, ci, ri, 'h', log, info)
             if steps:
@@ -276,12 +336,23 @@ def h_pass(state, log, info):
 
 
 def v_pass(state, log, info):
-    """Вертикальный проход: столбцы слева направо, ячейки сверху вниз."""
+    """Вертикальный проход: столбцы слева направо, ячейки сверху вниз.
+
+    Скан в столбце идёт по строкам от верхнего элемента столбца до
+    нижнего; мелкие строки (коридоры g) не выделяются.
+    """
     moved = 0
     for ci in range(len(state['widths'])):
-        for ri in range(len(state['heights'])):
+        rows = [r for c, r in state['pos'].values() if c == ci]
+        if not rows:
+            continue
+        lo, hi = min(rows), max(rows)
+        for ri in range(lo, hi + 1):
+            if state['heights'][ri] <= MIN_SIZE:
+                continue                     # мелкая строка не выделяется
             eid = _elem_at(state, ci, ri)
             if eid is None:
+                _scan(log, ci, ri, 'v', info)
                 continue
             state, steps = _analyze(state, eid, ci, ri, 'v', log, info)
             if steps:

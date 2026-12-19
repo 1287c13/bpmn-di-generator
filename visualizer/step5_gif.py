@@ -3,20 +3,19 @@
 Новый алгоритм (не прототип). После линий тока (шаг 4) схема сжимается:
 горизонтальный проход — строки сверху вниз, ячейки слева направо: элемент
 сдвигается на колонку левее, пока это возможно (пересчёт размеров столбцов
-по новому составу и локальная адаптация стрелок); затем вертикальный;
-проходы повторяются, пока пара (вертикаль + горизонталь) не перестанет
-менять схему. Типы стрелок заморожены (шаг 4): при сдвиге элемента едет
-только его точка крепления, ориентация отрезков сохраняется; нулевой
-последний отрезок убирается.
+по новому составу); затем вертикальный — на строку выше, но только в
+пределах своей дорожки (роль элемент не меняет); проходы повторяются, пока
+пара (вертикаль + горизонталь) не перестанет менять схему. Тип стрелки —
+лестница A6 по текущим c/r (как шаг 4), ломаная — по формулам типа; после
+сдвига стрелка берёт каноническую форму для нового положения концов.
 
 Кадры ч/б: сетка двух тонов (границы шагов/ролей — дорожки — темнее и
-толще, как на шаге 4), элементы с артефактами, стрелки. Анимация — это
-сканирование: каждая анализируемая ячейка (с элементом) получает кадр с
-подсветкой светло-серым креста «строка × столбец»; пустые ячейки и мелкие
-столбцы не кадрируются. Сдвиг элемента — плавная интерполяция геометрии,
-крест при этом остаётся на ячейке анализа (за элементом не едет). Финал:
-чистая раскладка без подсветки, затем свёрнутая таблица — пустые столбцы и
-строки убраны (основные линии — только границы дорожек-ролей). Финальный
+толще, как на шаге 4), элементы с артефактами, стрелки. Анимация — только
+сдвинувшиеся элементы: на каждый сдвиг два кадра — до и после; крест
+«строка × столбец» стоит на анализируемой ячейке (за элементом не едет).
+Финал: чистая раскладка без подсветки, затем свёрнутая таблица (пустые
+столбцы/строки убраны) — финальный кадр рисуется как БПМН-схема: клетчатой
+сетки нет, только горизонтальные линии дорожек (границы ролей). Финальный
 кадр — отдельным PNG в 2x разрешении.
 """
 import os
@@ -28,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bmlab import compress5, grid3
-from bmlab.arrows4 import VISUAL_INDENT, resolve_artifacts, route_sequence_flows
+from bmlab.arrows4 import resolve_artifacts, route_sequence_flows
 from bmlab.gifs import prepare_frames, save_gif
 from bmlab.model import Diagram
 from step3_gif import artifact_svg, element_svg
@@ -45,8 +44,10 @@ FW = 1200                       # ширина кадра GIF, px
 PNG_FW = 2400                   # ширина финального PNG (2x от кадра GIF), px
 MARGIN = 22.0                   # поля кадра, px
 DPR = 2                         # рендер в 2x и уменьшение (сглаживание)
-INTERP = 2                      # шагов интерполяции на сдвиг (кадров INTERP−1)
-START_HOLD, SCAN, MOVE, PAUSE, END_HOLD = 1500, 200, 120, 500, 2200   # мс
+START_HOLD, BEFORE, AFTER, PAUSE, END_HOLD = \
+    750, 90, 165, 250, 1100         # мс: старт, кадр «до сдвига», «после»,
+                                    # пауза перед свёрткой, финальный кадр
+                                    # (вдвое короче — просьба пользователя)
 
 INK = '#111111'
 NETWORK = '#3E3E3E'             # основная сеть (границы шагов/ролей — дорожки)
@@ -71,61 +72,6 @@ def geom_of(state, grid, items):
             'flows': flows, 'places': places}
 
 
-def _lerp(a, b, t):
-    return a + (b - a) * t
-
-
-def _lerp_boxes(b0, b1, t):
-    return tuple(_lerp(a, b, t) for a, b in zip(b0, b1))
-
-
-def _lerp_flows(fl0, fl1, t):
-    """Ломаные: точки интерполируются (число точек то же — формулы те же)."""
-    out = []
-    for f0, f1 in zip(fl0, fl1):
-        w0, w1 = f0['waypoints'], f1['waypoints']
-        f = dict(f1)
-        if len(w0) == len(w1):
-            wps = [(_lerp(p[0], q[0], t), _lerp(p[1], q[1], t))
-                   for p, q in zip(w0, w1)]
-            f['waypoints'] = wps
-            f['label'] = (wps[0][0] + VISUAL_INDENT / 2.0,
-                          wps[0][1] + VISUAL_INDENT / 2.0)
-        out.append(f)
-    return out
-
-
-def _lerp_places(p0, p1, t):
-    out = {}
-    for eid, places0 in p0.items():
-        places1 = p1.get(eid, [])
-        if len(places0) != len(places1):
-            out[eid] = places1 or places0
-            continue
-        lst = []
-        for a, b in zip(places0, places1):
-            pl = dict(b)
-            pl['x'] = _lerp(a['x'], b['x'], t)
-            pl['y'] = _lerp(a['y'], b['y'], t)
-            lst.append(pl)
-        out[eid] = lst
-    return out
-
-
-def lerp_geom(g0, g1, t):
-    """Промежуточная геометрия между состояниями (для плавного сдвига)."""
-    boxes = {k: _lerp_boxes(g0['boxes'][k], g1['boxes'][k], t)
-             for k in g0['boxes']}
-    return {
-        'widths': [_lerp(a, b, t) for a, b in zip(g0['widths'], g1['widths'])],
-        'heights': [_lerp(a, b, t)
-                    for a, b in zip(g0['heights'], g1['heights'])],
-        'boxes': boxes,
-        'flows': _lerp_flows(g0['flows'], g1['flows'], t),
-        'places': _lerp_places(g0['places'], g1['places'], t),
-    }
-
-
 def make_plan(max_w, max_h, n_branches, width=FW, margin=MARGIN):
     """Масштаб и размер кадра — по максимальной геометрии анимации."""
     scale = (width - 2 * margin) / max_w
@@ -147,13 +93,16 @@ def lane_bounds(state, items):
     return out
 
 
-def svg_frame(geom, plan, items, cross=None, lane_rows=None):
+def svg_frame(geom, plan, items, cross=None, lane_rows=None, clean=False):
     """SVG-кадр: сетка двух тонов, подсветка креста «строка × столбец»
     (cross = (ci, ri) или None), элементы с артефактами, стрелки.
 
     lane_rows — границы дорожек свёрнутой таблицы (после collapse): если
     заданы, основная сеть — только они (горизонтальные линии ролей;
     вертикальных основных линий нет — шагов в таблице больше нет).
+
+    clean — финальный кадр «как БПМН-схема»: клетчатой сетки нет совсем,
+    только горизонтальные линии дорожек (границы ролей) во всю ширину.
     """
     s, fw = plan['scale'], plan['fw']
     fh, k = plan['fh'], plan['k']
@@ -170,6 +119,12 @@ def svg_frame(geom, plan, items, cross=None, lane_rows=None):
     def Y(y):
         return oy + y * s
 
+    def path(items_, color, sw):
+        if not items_:
+            return ''
+        return ('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
+                % (''.join(items_), color, sw))
+
     parts = []
     if cross is not None:
         ci, ri = cross
@@ -181,32 +136,31 @@ def svg_frame(geom, plan, items, cross=None, lane_rows=None):
                      'fill="%s"/>'
                      % (X(0), Y(ys[ri]), W * s, (ys[ri + 1] - ys[ri]) * s,
                         CROSS))
-    # границы тайлов (шаг × роль — дорожки) — основная сеть; внутри — подсеть
-    main, sub = [], []
-    for i in range(1, len(xs) - 1):
-        d = 'M%.2f %.2fV%.2f' % (X(xs[i]), Y(0), Y(H))
-        if lane_rows is None:
-            (main if i % n == 0 else sub).append(d)
-        else:
-            sub.append(d)
-    for i in range(1, len(ys) - 1):
-        d = 'M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
-        if lane_rows is None:
-            (main if i % n == 0 else sub).append(d)
-        else:
-            (main if i in lane_rows else sub).append(d)
-
-    def path(items_, color, sw):
-        if not items_:
-            return ''
-        return ('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
-                % (''.join(items_), color, sw))
-
-    parts.append(path(sub, SUBNET, SUBNET_SW * k))
-    parts.append(path(main, NETWORK, NETWORK_SW * k))
-    parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
-                 'fill="none" stroke="%s" stroke-width="%.2f"/>'
-                 % (X(0), Y(0), W * s, H * s, INK, BORDER_SW * k))
+    if clean:
+        # чистая схема: только линии дорожек (границы ролей) во всю ширину
+        lines = ['M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
+                 for i in (lane_rows or ())]
+        parts.append(path(lines, NETWORK, NETWORK_SW * k))
+    else:
+        # границы тайлов (шаг × роль — дорожки) — основная сеть; внутри — подсеть
+        main, sub = [], []
+        for i in range(1, len(xs) - 1):
+            d = 'M%.2f %.2fV%.2f' % (X(xs[i]), Y(0), Y(H))
+            if lane_rows is None:
+                (main if i % n == 0 else sub).append(d)
+            else:
+                sub.append(d)
+        for i in range(1, len(ys) - 1):
+            d = 'M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
+            if lane_rows is None:
+                (main if i % n == 0 else sub).append(d)
+            else:
+                (main if i in lane_rows else sub).append(d)
+        parts.append(path(sub, SUBNET, SUBNET_SW * k))
+        parts.append(path(main, NETWORK, NETWORK_SW * k))
+        parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
+                     'fill="none" stroke="%s" stroke-width="%.2f"/>'
+                     % (X(0), Y(0), W * s, H * s, INK, BORDER_SW * k))
     for it in items:
         bx = geom['boxes'][it['id']]
         parts.append(element_svg(it, X(bx[0] + bx[2] / 2),
@@ -273,51 +227,28 @@ def shoot_frames(svgs, fh, fw=FW, out_dir=None):
     return paths
 
 
-def show_events(log):
-    """События сканирования для анимации: все проходы, где были сдвиги,
-    плюс первый вертикальный проход (сканирование по столбцам показываем,
-    даже если он ничего не сдвинул); полностью пустые проходы пропускаем."""
-    by_pass = {}
-    for e in log:
-        by_pass.setdefault(e['pass'], []).append(e)
-    first_v = None
-    for p in sorted(by_pass):
-        if by_pass[p] and by_pass[p][0]['axis'] == 'v':
-            first_v = p
-            break
-    out = []
-    for p in sorted(by_pass):
-        es = by_pass[p]
-        if any(e['steps'] for e in es) or p == first_v:
-            out.extend(es)
-    return out
-
-
 def build_motion(state0, log, grid, items, collapsed):
-    """Геометрии кадров, длительности и подсветка креста «строка × столбец».
+    """Кадры анимации: старт → на каждый сдвиг ДВА кадра (до и после) →
+    чистый финал → свёрнутая таблица.
 
-    Старт — кадр шага 4 (без подсветки). Сканирование: каждая анализируемая
-    ячейка (с элементом) — кадр с крестом на ней (и со сдвигом, и без);
-    пустые ячейки и мелкие столбцы не кадрируются. Сдвиг — плавная
-    интерполяция геометрии, крест при этом НЕ едет за элементом — стоит на
-    ячейке анализа. Финал: чистая раскладка → свёрнутая таблица.
+    Показываются только сдвинувшиеся элементы (по журналу сжатия). Крест
+    «строка × столбец» стоит на анализируемой ячейке (`cell`) и на обоих
+    кадрах сдвига не двигается — за элементом не едет.
     """
     geoms = [geom_of(state0, grid, items)]
     durs = [START_HOLD]
     crosses = [None]
     prev = geoms[0]
-    for e in show_events(log):
-        geoms.append(prev)                 # кадр сканирования: ячейка from
-        durs.append(SCAN)
-        crosses.append(e['from'])
+    for e in log:
         if not e['steps']:
             continue
+        geoms.append(prev)                 # кадр «до сдвига»
+        durs.append(BEFORE)
+        crosses.append(e['cell'])
         g1 = geom_of(e['state'], grid, items)
-        for kk in range(1, INTERP):
-            t = kk / float(INTERP)
-            geoms.append(lerp_geom(prev, g1, t))
-            durs.append(MOVE)
-            crosses.append(e['from'])      # фокус остаётся на ячейке анализа
+        geoms.append(g1)                   # кадр «после сдвига»
+        durs.append(AFTER)
+        crosses.append(e['cell'])
         prev = g1
     geoms.append(prev)                     # финал без подсветки
     durs.append(PAUSE)
@@ -331,10 +262,8 @@ def build_motion(state0, log, grid, items, collapsed):
 def probe(state, width0, height0, log, geoms, durs):
     """Печать модели шага 5 (для сверки, без рендера)."""
     moves = [e for e in log if e['steps']]
-    events = show_events(log)
-    print('elements: %d, scan cells: %d (shown %d), moves: %d, frames: %d'
-          % (len(state['items']), len(log), len(events), len(moves),
-             len(geoms)))
+    print('elements: %d, moves: %d, frames: %d'
+          % (len(state['items']), len(moves), len(geoms)))
     print('geometry: %g x %g -> %g x %g (collapsed)'
           % (width0, height0, sum(state['widths']), sum(state['heights'])))
     print('total duration: %.1f s' % (sum(durs) / 1000.0))
@@ -362,7 +291,8 @@ def main(probe_only=False):
     lanes = lane_bounds(state, items)
     plan = make_plan(width0, height0, grid.n_branches)
     svgs = [svg_frame(g, plan, items, c) for g, c in zip(geoms, crosses)]
-    svgs[-1] = svg_frame(geoms[-1], plan, items, None, lane_rows=lanes)
+    svgs[-1] = svg_frame(geoms[-1], plan, items, None, lane_rows=lanes,
+                         clean=True)
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     frames = prepare_frames(paths, crop=False)
@@ -374,7 +304,7 @@ def main(probe_only=False):
                         grid.n_branches, width=PNG_FW,
                         margin=MARGIN * kpng)
     hi_path = shoot_frames([svg_frame(geoms[-1], hi_plan, items, None,
-                                      lane_rows=lanes)],
+                                      lane_rows=lanes, clean=True)],
                            hi_plan['fh'], hi_plan['fw'], WORK / 'png')[0]
     png = os.path.join(IMAGES, PNG_NAME)
     shutil.copyfile(hi_path, png)
