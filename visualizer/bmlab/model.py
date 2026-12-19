@@ -35,6 +35,7 @@ class Diagram:
         root = ET.fromstring(xml_text)
         self.nodes = {}
         self.flows = {}
+        self.message_flows = {}
         self.lanes = []
         self.associations = {}
         self.artifacts = {}
@@ -42,6 +43,7 @@ class Diagram:
         self.di_lanes = {}
         self.di_edges = {}
         self._parse_process(root)
+        self._parse_message_flows(root)
         self._parse_di(root)
 
     def _parse_process(self, root):
@@ -105,6 +107,18 @@ class Diagram:
         for idx, lane in enumerate(self.lanes):
             for nid in lane['nodes']:
                 self._node_lane[nid] = idx
+
+    def _parse_message_flows(self, root):
+        """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""
+        for el in root.iter():
+            if _local(el.tag) == 'messageFlow':
+                fid = el.get('id')
+                self.message_flows[fid] = {
+                    'id': fid,
+                    'name': el.get('name') or '',
+                    'source': el.get('sourceRef'),
+                    'target': el.get('targetRef'),
+                }
 
     def _parse_di(self, root):
         for el in root.iter():
