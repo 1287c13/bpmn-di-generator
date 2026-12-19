@@ -240,75 +240,95 @@ def _elem_at(state, ci, ri):
 
 # --- проходы ----------------------------------------------------------------
 
-def h_pass(state, log, phase):
+def _analyze(state, eid, ci, ri, axis, log, info):
+    """Анализ элемента в ячейке (ci, ri): пробные сдвиги до первой неудачи.
+
+    В журнал пишется КАЖДАЯ ячейка сканирования — и со сдвигом, и без
+    (steps = 0): по журналу строится анимация сканирования.
+    """
+    trial = state
+    steps = 0
+    while True:
+        nxt = try_step(trial, eid, axis)
+        if nxt is None:
+            break
+        trial = nxt
+        steps += 1
+    log.append({'el': eid, 'axis': axis, 'from': (ci, ri),
+                'to': trial['pos'][eid], 'steps': steps,
+                'pass': info['pass'], 'round': info['round'],
+                'state': trial if steps else None})
+    return trial, steps
+
+
+def h_pass(state, log, info):
     """Горизонтальный проход: строки сверху вниз, ячейки слева направо."""
-    changed = 0
+    moved = 0
     for ri in range(len(state['heights'])):
         for ci in range(len(state['widths'])):
             eid = _elem_at(state, ci, ri)
             if eid is None:
                 continue
-            trial = state
-            steps = 0
-            while True:
-                nxt = try_step(trial, eid, 'h')
-                if nxt is None:
-                    break
-                trial = nxt
-                steps += 1
+            state, steps = _analyze(state, eid, ci, ri, 'h', log, info)
             if steps:
-                log.append({'el': eid, 'axis': 'h', 'steps': steps,
-                            'from': state['pos'][eid],
-                            'to': trial['pos'][eid], 'phase': phase,
-                            'state': trial})
-                state = trial
-                changed += 1
-    return state, changed
+                moved += 1
+    return state, moved
 
 
-def v_pass(state, log, phase):
+def v_pass(state, log, info):
     """Вертикальный проход: столбцы слева направо, ячейки сверху вниз."""
-    changed = 0
+    moved = 0
     for ci in range(len(state['widths'])):
         for ri in range(len(state['heights'])):
             eid = _elem_at(state, ci, ri)
             if eid is None:
                 continue
-            trial = state
-            steps = 0
-            while True:
-                nxt = try_step(trial, eid, 'v')
-                if nxt is None:
-                    break
-                trial = nxt
-                steps += 1
+            state, steps = _analyze(state, eid, ci, ri, 'v', log, info)
             if steps:
-                log.append({'el': eid, 'axis': 'v', 'steps': steps,
-                            'from': state['pos'][eid],
-                            'to': trial['pos'][eid], 'phase': phase,
-                            'state': trial})
-                state = trial
-                changed += 1
-    return state, changed
+                moved += 1
+    return state, moved
 
 
-def compress(state, log=None):
+def collapse(state):
+    """Убрать пустые столбцы и строки: после стабилизации в них уже ничего
+    не попадёт — сетка сжимается вплотную к содержимому."""
+    used_c = sorted({c for c, r in state['pos'].values()})
+    used_r = sorted({r for c, r in state['pos'].values()})
+    cmap = {c: i for i, c in enumerate(used_c)}
+    rmap = {r: i for i, r in enumerate(used_r)}
+    out = dict(state)
+    out['widths'] = [state['widths'][c] for c in used_c]
+    out['heights'] = [state['heights'][r] for r in used_r]
+    out['pos'] = {eid: (cmap[c], rmap[r])
+                  for eid, (c, r) in state['pos'].items()}
+    return out
+
+
+def compress(state, log=None, collapse_empties=True):
     """Сжатие: H-проходы до стабилизации, V-проходы до стабилизации, ... —
-    пока очередная пара (V + H) не даст нуля сдвигов."""
+    пока очередная пара (V + H) не даст ни одного сдвига; затем пустые
+    столбцы и строки убираются (`collapse`)."""
     if log is None:
         log = []
-    phase = 0
+    pass_no = 0
+    round_no = 0
     while True:
-        phase += 1
-        round_shifts = len(log)
+        round_no += 1
+        n0 = len(log)
         while True:                        # горизонталь до стабилизации
-            state, ch = h_pass(state, log, ('h', phase))
+            pass_no += 1
+            state, ch = h_pass(state, log,
+                               {'pass': pass_no, 'round': round_no})
             if not ch:
                 break
         while True:                        # вертикаль до стабилизации
-            state, ch = v_pass(state, log, ('v', phase))
+            pass_no += 1
+            state, ch = v_pass(state, log,
+                               {'pass': pass_no, 'round': round_no})
             if not ch:
                 break
-        if len(log) == round_shifts:       # пара (V + H) ничего не дала
+        if not any(e['steps'] for e in log[n0:]):  # пара (V + H) пустая
             break
+    if collapse_empties:
+        state = collapse(state)
     return state, log

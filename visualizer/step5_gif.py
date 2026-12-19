@@ -10,11 +10,14 @@
 последний отрезок убирается.
 
 Кадры ч/б: сетка двух тонов (границы шагов/ролей — дорожки — темнее и
-толще, как на шаге 4), на каждом сдвиге светло-серым подсвечен крест
-«строка × столбец» анализируемой ячейки (откуда сдвигается элемент),
-элементы с артефактами, стрелки; каждый сдвиг — плавная интерполяция
-геометрии. Финальный кадр — чистый (без подсветки), отдельным PNG в 2x
-разрешении.
+толще, как на шаге 4), элементы с артефактами, стрелки. Анимация — это
+сканирование: каждая анализируемая ячейка (с элементом) получает кадр с
+подсветкой светло-серым креста «строка × столбец»; пустые ячейки и мелкие
+столбцы не кадрируются. Сдвиг элемента — плавная интерполяция геометрии,
+крест при этом остаётся на ячейке анализа (за элементом не едет). Финал:
+чистая раскладка без подсветки, затем свёрнутая таблица — пустые столбцы и
+строки убраны (основные линии — только границы дорожек-ролей). Финальный
+кадр — отдельным PNG в 2x разрешении.
 """
 import os
 import shutil
@@ -42,8 +45,8 @@ FW = 1200                       # ширина кадра GIF, px
 PNG_FW = 2400                   # ширина финального PNG (2x от кадра GIF), px
 MARGIN = 22.0                   # поля кадра, px
 DPR = 2                         # рендер в 2x и уменьшение (сглаживание)
-INTERP = 2                      # кадров интерполяции на один сдвиг
-START_HOLD, MOVE, HOLD, END_HOLD = 1500, 130, 420, 2200   # мс
+INTERP = 2                      # шагов интерполяции на сдвиг (кадров INTERP−1)
+START_HOLD, SCAN, MOVE, PAUSE, END_HOLD = 1500, 200, 120, 500, 2200   # мс
 
 INK = '#111111'
 NETWORK = '#3E3E3E'             # основная сеть (границы шагов/ролей — дорожки)
@@ -131,10 +134,27 @@ def make_plan(max_w, max_h, n_branches, width=FW, margin=MARGIN):
             'n_branches': n_branches}
 
 
-def svg_frame(geom, plan, items, cross=None):
-    """SVG-кадр: сетка двух тонов (дорожки/шаги — основная сеть ярче),
-    подсветка креста «строка × столбец» (cross = (ci, ri) или None),
-    элементы с артефактами, стрелки."""
+def lane_bounds(state, items):
+    """Границы дорожек (ролей) в свёрнутой таблице: номера границ между
+    строками, где меняется роль элемента."""
+    role_of_row = {}
+    for it in items:
+        role_of_row[state['pos'][it['id']][1]] = it['role']
+    out = []
+    for i in range(1, len(state['heights'])):
+        if role_of_row.get(i) != role_of_row.get(i - 1):
+            out.append(i)
+    return out
+
+
+def svg_frame(geom, plan, items, cross=None, lane_rows=None):
+    """SVG-кадр: сетка двух тонов, подсветка креста «строка × столбец»
+    (cross = (ci, ri) или None), элементы с артефактами, стрелки.
+
+    lane_rows — границы дорожек свёрнутой таблицы (после collapse): если
+    заданы, основная сеть — только они (горизонтальные линии ролей;
+    вертикальных основных линий нет — шагов в таблице больше нет).
+    """
     s, fw = plan['scale'], plan['fw']
     fh, k = plan['fh'], plan['k']
     n = plan['n_branches']
@@ -165,10 +185,16 @@ def svg_frame(geom, plan, items, cross=None):
     main, sub = [], []
     for i in range(1, len(xs) - 1):
         d = 'M%.2f %.2fV%.2f' % (X(xs[i]), Y(0), Y(H))
-        (main if i % n == 0 else sub).append(d)
+        if lane_rows is None:
+            (main if i % n == 0 else sub).append(d)
+        else:
+            sub.append(d)
     for i in range(1, len(ys) - 1):
         d = 'M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
-        (main if i % n == 0 else sub).append(d)
+        if lane_rows is None:
+            (main if i % n == 0 else sub).append(d)
+        else:
+            (main if i in lane_rows else sub).append(d)
 
     def path(items_, color, sw):
         if not items_:
@@ -247,31 +273,56 @@ def shoot_frames(svgs, fh, fw=FW, out_dir=None):
     return paths
 
 
-def build_motion(state0, log, grid, items):
+def show_events(log):
+    """События сканирования для анимации: все проходы, где были сдвиги,
+    плюс первый вертикальный проход (сканирование по столбцам показываем,
+    даже если он ничего не сдвинул); полностью пустые проходы пропускаем."""
+    by_pass = {}
+    for e in log:
+        by_pass.setdefault(e['pass'], []).append(e)
+    first_v = None
+    for p in sorted(by_pass):
+        if by_pass[p] and by_pass[p][0]['axis'] == 'v':
+            first_v = p
+            break
+    out = []
+    for p in sorted(by_pass):
+        es = by_pass[p]
+        if any(e['steps'] for e in es) or p == first_v:
+            out.extend(es)
+    return out
+
+
+def build_motion(state0, log, grid, items, collapsed):
     """Геометрии кадров, длительности и подсветка креста «строка × столбец».
 
-    Старт — без подсветки (кадр шага 4). Каждый сдвиг — крест на ячейке,
-    которую анализирует алгоритм (откуда сдвигается элемент); кадры сдвига
-    плавные (интерполяция геометрии). Финал — чистый кадр без подсветки.
+    Старт — кадр шага 4 (без подсветки). Сканирование: каждая анализируемая
+    ячейка (с элементом) — кадр с крестом на ней (и со сдвигом, и без);
+    пустые ячейки и мелкие столбцы не кадрируются. Сдвиг — плавная
+    интерполяция геометрии, крест при этом НЕ едет за элементом — стоит на
+    ячейке анализа. Финал: чистая раскладка → свёрнутая таблица.
     """
     geoms = [geom_of(state0, grid, items)]
     durs = [START_HOLD]
     crosses = [None]
     prev = geoms[0]
-    for e in log:
-        if e.get('state') is None:
+    for e in show_events(log):
+        geoms.append(prev)                 # кадр сканирования: ячейка from
+        durs.append(SCAN)
+        crosses.append(e['from'])
+        if not e['steps']:
             continue
         g1 = geom_of(e['state'], grid, items)
-        for kk in range(1, INTERP + 1):
+        for kk in range(1, INTERP):
             t = kk / float(INTERP)
-            geoms.append(g1 if kk == INTERP else lerp_geom(prev, g1, t))
-            durs.append(HOLD if kk == INTERP else MOVE)
-            # анализ — в исходной ячейке (from); после сдвига крест на той
-            # колонке, куда элемент приехал (to): старая колонка пустеет и
-            # сжимается до коридора — её подсветка была бы с волосок
-            crosses.append(e['from'] if kk < INTERP else e['to'])
+            geoms.append(lerp_geom(prev, g1, t))
+            durs.append(MOVE)
+            crosses.append(e['from'])      # фокус остаётся на ячейке анализа
         prev = g1
-    geoms.append(prev)                 # финальный кадр — без подсветки
+    geoms.append(prev)                     # финал без подсветки
+    durs.append(PAUSE)
+    crosses.append(None)
+    geoms.append(geom_of(collapsed, grid, items))   # свёрнутая таблица
     durs.append(END_HOLD)
     crosses.append(None)
     return geoms, durs, crosses
@@ -279,10 +330,12 @@ def build_motion(state0, log, grid, items):
 
 def probe(state, width0, height0, log, geoms, durs):
     """Печать модели шага 5 (для сверки, без рендера)."""
-    moves = [e for e in log if e.get('state') is not None]
-    print('elements: %d, moves: %d, frames: %d'
-          % (len(state['items']), len(moves), len(geoms)))
-    print('geometry: %g x %g -> %g x %g'
+    moves = [e for e in log if e['steps']]
+    events = show_events(log)
+    print('elements: %d, scan cells: %d (shown %d), moves: %d, frames: %d'
+          % (len(state['items']), len(log), len(events), len(moves),
+             len(geoms)))
+    print('geometry: %g x %g -> %g x %g (collapsed)'
           % (width0, height0, sum(state['widths']), sum(state['heights'])))
     print('total duration: %.1f s' % (sum(durs) / 1000.0))
     for e in moves:
@@ -298,27 +351,30 @@ def main(probe_only=False):
         widths, heights = grid3.place(grid, item, widths, heights)
     flows = route_sequence_flows(diagram, grid, items, widths, heights)
     state0 = compress5.build_state(grid, items, diagram, flows, widths, heights)
-    state, log = compress5.compress(state0)
+    state, log = compress5.compress(state0)     # state — после свёртки
     width0, height0 = sum(state0['widths']), sum(state0['heights'])
-    geoms, durs, crosses = build_motion(state0, log, grid, items)
+    geoms, durs, crosses = build_motion(state0, log, grid, items, state)
 
     if probe_only:
         probe(state, width0, height0, log, geoms, durs)
         return
 
+    lanes = lane_bounds(state, items)
     plan = make_plan(width0, height0, grid.n_branches)
     svgs = [svg_frame(g, plan, items, c) for g, c in zip(geoms, crosses)]
+    svgs[-1] = svg_frame(geoms[-1], plan, items, None, lane_rows=lanes)
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     frames = prepare_frames(paths, crop=False)
     os.makedirs(IMAGES, exist_ok=True)
-    gif = save_gif(frames, os.path.join(IMAGES, GIF_NAME), durs, colors=32)
+    gif = save_gif(frames, os.path.join(IMAGES, GIF_NAME), durs, colors=16)
     # финальный кадр — отдельным PNG в повышенном разрешении (PNG_FW)
     kpng = PNG_FW / float(FW)
     hi_plan = make_plan(sum(state['widths']), sum(state['heights']),
                         grid.n_branches, width=PNG_FW,
                         margin=MARGIN * kpng)
-    hi_path = shoot_frames([svg_frame(geoms[-1], hi_plan, items)],
+    hi_path = shoot_frames([svg_frame(geoms[-1], hi_plan, items, None,
+                                      lane_rows=lanes)],
                            hi_plan['fh'], hi_plan['fw'], WORK / 'png')[0]
     png = os.path.join(IMAGES, PNG_NAME)
     shutil.copyfile(hi_path, png)
