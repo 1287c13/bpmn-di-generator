@@ -115,52 +115,28 @@ def build_message_flows(diagram, boxes):
 
     Линии прокладываются по порядку XML; при наложении коридоров линия,
     которая прокладывается второй, сдвигает свой уровень (см. msg6:
-    `message_route(..., avoid=...)`). Подпись — у стрелки (конец линии),
+    `route_message_flows`). Подпись — у стрелки (конец линии),
     сбоку от последнего отрезка: над стрелкой, если линия падает вниз, и
     под ней, если поднимается вверх.
     """
     out = []
-    routed = []
-    for fid, mf in diagram.message_flows.items():
-        src, tgt = mf['source'], mf['target']
-        if src not in boxes or tgt not in boxes:
-            continue
-        wps = msg6.message_route(src, tgt, boxes, avoid=routed)
-        routed.append(wps)
+    for f in msg6.route_message_flows(diagram, boxes):
+        wps = f['waypoints']
         dx = VISUAL_INDENT / 2.0
         if wps[-1][1] > wps[-2][1]:            # падение вниз (цель ниже)
             label = (wps[-1][0] + dx, wps[-1][1] - 20.0)
         else:                                  # подъём вверх (цель выше)
             label = (wps[-1][0] + dx, wps[-1][1] + 24.0)
         out.append({
-            'id': fid, 'kind': 'message', 'waypoints': wps,
-            'label': label, 'name': mf.get('name', ''),
+            'id': f['id'], 'kind': 'message', 'waypoints': wps,
+            'label': label, 'name': f['name'],
         })
     return out
 
 
 def build_associations(diagram, boxes, places):
     """Линии ассоциаций: прямая от элемента к его артефакту (порядок XML)."""
-    out = []
-    for aid, a in diagram.associations.items():
-        src, tgt = a['source'], a['target']
-        if src in boxes and tgt in diagram.artifacts:
-            elem, art = src, tgt
-        elif tgt in boxes and src in diagram.artifacts:
-            elem, art = tgt, src
-        else:
-            continue
-        rect = None
-        for pl in places.get(elem, ()):
-            if pl['art']['id'] == art:
-                ad = pl['art']
-                rect = (pl['x'], pl['y'], ad['w'], ad['h'])
-                break
-        if rect is None:
-            continue
-        p0, p1 = msg6.association_route(boxes[elem], rect)
-        out.append({'id': aid, 'p0': p0, 'p1': p1})
-    return out
+    return msg6.association_lines(diagram, boxes, places)
 
 
 PAGE = ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>'

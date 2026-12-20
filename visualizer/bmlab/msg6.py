@@ -199,6 +199,56 @@ def message_route(src_id, tgt_id, boxes, avoid=()):
     return [(xs, ys0), (xt, yt)]
 
 
+def route_message_flows(diagram, boxes):
+    """Все потоки сообщений диаграммы по порядку XML, с разводом наложений.
+
+    boxes — {id: (x, y, w, h)} габариты элементов раскладки; потоки, концы
+    которых не в раскладке, пропускаются. Возвращает [{'id', 'waypoints',
+    'name', 'source', 'target'}] в порядке XML (avoid — уже проложенные).
+    """
+    out = []
+    routed = []
+    for fid, mf in diagram.message_flows.items():
+        src, tgt = mf['source'], mf['target']
+        if src not in boxes or tgt not in boxes:
+            continue
+        wps = message_route(src, tgt, boxes, avoid=routed)
+        routed.append(wps)
+        out.append({'id': fid, 'waypoints': wps, 'name': mf.get('name', ''),
+                    'source': src, 'target': tgt})
+    return out
+
+
+def association_lines(diagram, boxes, places):
+    """Линии ассоциаций: [{id, p0, p1}] по порядку XML (прямая элемент—артефакт).
+
+    places — {id элемента: [{'art', 'x', 'y'}, ...]} (размещение артефактов
+    в кольцах ячеек, arrows4.resolve_artifacts). Ассоциация связывает элемент
+    с артефактом; линия — от контура элемента к контуру артефакта.
+    """
+    out = []
+    for aid, a in diagram.associations.items():
+        src, tgt = a['source'], a['target']
+        if src in boxes and tgt in diagram.artifacts:
+            elem, art = src, tgt
+        elif tgt in boxes and src in diagram.artifacts:
+            elem, art = tgt, src
+        else:
+            continue
+        rect = None
+        for pl in places.get(elem, ()):
+            if pl['art']['id'] == art:
+                ad = pl['art']
+                rect = (pl['x'], pl['y'], ad['w'], ad['h'])
+                break
+        if rect is None:
+            continue
+        p0, p1 = association_route(boxes[elem], rect)
+        out.append({'id': aid, 'p0': p0, 'p1': p1,
+                    'name': a.get('name', ''), 'element': elem, 'artifact': art})
+    return out
+
+
 def _box_hit_point(box, dx, dy):
     """Точка на контуре бокса: из центра по направлению (dx, dy)."""
     x, y, w, h = box

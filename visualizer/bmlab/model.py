@@ -78,6 +78,7 @@ class Diagram:
                     aid = child.get('id')
                     self.associations[aid] = {
                         'id': aid,
+                        'name': child.get('name') or '',
                         'source': child.get('sourceRef'),
                         'target': child.get('targetRef'),
                     }
