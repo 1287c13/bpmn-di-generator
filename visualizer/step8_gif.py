@@ -214,8 +214,8 @@ def probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,
     """Печать модели шага 8 (для сверки, без рендера)."""
     nh = sum(1 for e in log if e['axis'] == 'h')
     nv = len(log) - nh
-    print('moves: %d (h %d, v %d); min distance: X=%g Y=%g'
-          % (len(log), nh, nv, md_x, md_y))
+    print('moves: %d (h %d, v %d); min distance: X=%g Y=%g; SPACE=%g'
+          % (len(log), nh, nv, md_x, md_y, bands8.SPACE))
     for e in log:
         name = 'col' if e['axis'] == 'h' else 'row'
         print('  %s %2d  shift %8.2f  %s'
@@ -233,9 +233,21 @@ def probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,
                if places7.get(lb['id']) != lb['place']]
     print('labels: %d; place changed vs step 7: %d %s'
           % (len(geom['labels']), len(changed), changed))
-    print('flows valid:', bands8.valid(boxes_f, geom['flows']))
+    arts = bands8.artifact_offsets(places0, boxes0)
+    arects = bands8.art_rects(arts, boxes_f)
+    print('flows valid:', bands8.valid(fds, boxes_f, geom['flows'], arects))
     print('gaps after: X=%g Y=%g'
           % (bands8.min_gap(boxes_f, 0), bands8.min_gap(boxes_f, 1)))
+    own = {fd['id']: (fd['src'], fd['tgt']) for fd in fds}
+    cb = None
+    for fl in geom['flows']:
+        for p, q in zip(fl['waypoints'], fl['waypoints'][1:]):
+            for bid, box in boxes_f.items():
+                if bid in own[fl['id']]:
+                    continue
+                d = bands8.rect_seg_dist(box, p, q)
+                cb = d if cb is None else min(cb, d)
+    print('min clearance line->foreign box: %.2f' % cb)
 
 
 def main(probe_only=False):
@@ -256,8 +268,9 @@ def main(probe_only=False):
     cols, rows = bands8.capture(state_f, items)
     md_x = bands8.min_gap(boxes0, 0)
     md_y = bands8.min_gap(boxes0, 1)
-    boxes_f, log = bands8.compact(fds, boxes0, cols, rows, md_x, md_y)
     places0 = labels7.geometry(state_f, diagram, grid, items)['places']
+    arts = bands8.artifact_offsets(places0, boxes0)
+    boxes_f, log = bands8.compact(fds, boxes0, cols, rows, md_x, md_y, arts)
 
     if probe_only:
         probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,

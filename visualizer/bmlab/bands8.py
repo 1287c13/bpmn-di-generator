@@ -18,22 +18,29 @@
 Предел сдвига полосы:
   * по элементам — минимальный зазор между элементом полосы и соседним
     статичным элементом (перекрытие проекций на другую ось) минус
-    минимальное расстояние схемы по этой оси (`min_gap` — минимальный зазор
-    между соседними элементами входной раскладки: X = 20, Y = 36);
+    минимальное расстояние схемы по этой оси (`min_gap`: X = 20, Y = 36)
+    минус константа SPACE = 20 — пространство, остающееся между элементами;
   * по границе 0 — крайняя полоса встаёт в 0 (внешнее поле убирается);
   * по геометрии — после сдвига (типы и ломаные стрелок — по новым
-    координатам, лестница A6) боксы не пересекаются, отрезки только осевые
-    и не пересекают внутренность боксов; максимальный корректный сдвиг
-    ищется делением пополам.
+    координатам, лестница A6) корректность `valid`: боксы не пересекаются;
+    отрезки только осевые и не короче EPS_SEG; линия не пересекает и не
+    подходит ближе SPACE к чужому (не своему концу) боксу и к габариту
+    артефакта (форма + подпись — тоже объект анализа); чужой бокс — то же
+    к габариту артефакта. Максимальный корректный сдвиг — делением пополам.
 
 После сжатия артефакты едут со своими элементами, линии сообщений и
 ассоциации проводятся заново (msg6), подписи размещаются заново теми же
-кандидатами и проверками шага 7 (labels7) — без роста ячеек (сетки уже нет).
+кандидатами и проверками шага 7 (labels7) — без роста ячеек (сетки уже нет):
+каждая плашка подписи проверяется на пересечение с линиями, боксами,
+артефактами и другими плашками; подписи артефактов входят в их габариты.
 """
 from . import compress5, grid3, labels7, msg6
 from .arrows4 import VISUAL_INDENT
 
 EPS = 1e-6
+EPS_SEG = 1e-3                  # отрезок короче — нулевой (вырожденный)
+SPACE = 20.0                    # минимальное расстояние между объектами
+                                # (элементы, линии, артефакты) после сжатия
 MAX_ROUNDS = 25                 # предохранитель внешнего цикла
 
 
@@ -87,7 +94,8 @@ def waypoints(fd, t, boxes):
         wps = [first, last]
     out = [wps[0]]
     for p in wps[1:]:
-        if abs(p[0] - out[-1][0]) < EPS and abs(p[1] - out[-1][1]) < EPS:
+        if abs(p[0] - out[-1][0]) < EPS_SEG \
+                and abs(p[1] - out[-1][1]) < EPS_SEG:
             continue
         out.append(p)
     return out
@@ -107,17 +115,71 @@ def derive(fds, boxes):
     return out
 
 
-def valid(boxes, flows):
-    """Геометрия корректна (как шаг 5): отрезки только осевые и ненулевые,
-    боксы попарно не пересекаются, ни один отрезок не пересекает
-    внутренность бокса. Возвращает None или причину первого нарушения.
+def rect_seg_dist(rect, p, q):
+    """Расстояние между прямоугольником (x, y, w, h) и осевым отрезком p–q."""
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x, y, x + w, y + h
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    dx = max(x0 - sx1, sx0 - x1, 0.0)
+    dy = max(y0 - sy1, sy0 - y1, 0.0)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def rect_dist(a, b):
+    """Расстояние между прямоугольниками (0 — пересекаются или касаются)."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    dx = max(bx - (ax + aw), ax - (bx + bw), 0.0)
+    dy = max(by - (ay + ah), ay - (by + bh), 0.0)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def artifact_offsets(places, boxes):
+    """Смещения габаритов артефактов относительно своего элемента.
+
+    places — {id элемента: [{'art', 'x', 'y'}]} (раскладка шагов 6–7);
+    boxes — боксы входной раскладки. Возвращает [(host, (dx, dy, w, h))] —
+    габарит артефакта (форма + подпись) едет вместе с элементом.
     """
+    out = []
+    for host, pls in places.items():
+        b = boxes[host]
+        for pl in pls:
+            art = pl['art']
+            out.append((host, (pl['x'] - b[0], pl['y'] - b[1],
+                               art['w'], art['h'])))
+    return out
+
+
+def art_rects(arts, boxes):
+    """Габариты артефактов при данных боксах: [(host, (x, y, w, h))]."""
+    out = []
+    for host, (dx, dy, w, h) in arts:
+        b = boxes[host]
+        out.append((host, (b[0] + dx, b[1] + dy, w, h)))
+    return out
+
+
+def valid(fds, boxes, flows, arts=(), space=SPACE):
+    """Геометрия корректна (как шаг 5, плюс минимальные расстояния).
+
+    * отрезки ломаных только осевые и не короче EPS_SEG;
+    * боксы элементов попарно не пересекаются;
+    * ни один отрезок не пересекает внутренность бокса — и подходит к
+      чужому (не своему концу) боксу не ближе space;
+    * габариты артефактов (форма + подпись) — тоже объекты: отрезок не
+      пересекает и не подходит ближе space, чужой бокс — тоже.
+    arts — [(host_id, (x, y, w, h)), ...]; возвращает None или причину.
+    """
+    own = {fd['id']: (fd['src'], fd['tgt']) for fd in fds}
     for fl in flows:
         wps = fl['waypoints']
         if len(wps) < 2:
             return 'degenerate ' + fl['id']
         for p, q in zip(wps, wps[1:]):
-            if compress5._seg_orient(p, q) in (None, 'd'):
+            if compress5._seg_orient(p, q) in (None, 'd') \
+                    or abs(p[0] - q[0]) + abs(p[1] - q[1]) < EPS_SEG:
                 return 'segment ' + fl['id']
     ids = list(boxes)
     for i in range(len(ids)):
@@ -125,11 +187,26 @@ def valid(boxes, flows):
             if compress5._rects_overlap(boxes[ids[i]], boxes[ids[j]]):
                 return 'boxes %s %s' % (ids[i], ids[j])
     for fl in flows:
+        src, tgt = own.get(fl['id'], (None, None))
         wps = fl['waypoints']
         for p, q in zip(wps, wps[1:]):
             for bid, box in boxes.items():
                 if compress5._seg_hits_rect(p, q, box):
                     return 'segment %s x %s' % (fl['id'], bid)
+                if bid != src and bid != tgt \
+                        and rect_seg_dist(box, p, q) < space - EPS:
+                    return 'clearance %s x %s' % (fl['id'], bid)
+            for host, rect in arts:
+                if compress5._seg_hits_rect(p, q, rect) \
+                        or rect_seg_dist(rect, p, q) < space - EPS:
+                    return 'artifact %s x %s' % (fl['id'], host)
+    for bid, box in boxes.items():
+        for host, rect in arts:
+            if host == bid:
+                continue
+            if compress5._rects_overlap(box, rect) \
+                    or rect_dist(box, rect) < space - EPS:
+                return 'artifact-box %s x %s' % (host, bid)
     return None
 
 
@@ -174,12 +251,13 @@ def capture(state, items):
 
 # --- 8b. Предел сдвига полосы и проверка --------------------------------------
 
-def shift_limit(boxes, ids, axis, md):
+def shift_limit(boxes, ids, axis, md, space=SPACE):
     """Предел сдвига полосы влево ('h') / вверх ('v') по элементам.
 
     Минимальный зазор между элементом полосы и соседним статичным элементом
     (перекрытие проекций на другую ось) минус минимальное расстояние схемы
-    md; плюс расстояние до границы 0 (крайняя полоса встаёт в 0). Если
+    md минус константа SPACE (пространство, остающееся между элементами);
+    плюс расстояние до границы 0 (крайняя полоса встаёт в 0). Если
     предел ≤ 0 — полоса не двигается.
     """
     lim = min(boxes[i][axis] for i in ids)          # до границы 0
@@ -191,11 +269,11 @@ def shift_limit(boxes, ids, axis, md):
             if axis == 0:
                 if bm[1] + EPS < bs[1] + bs[3] and bs[1] + EPS < bm[1] + bm[3]:
                     if bs[0] + bs[2] <= bm[0] + EPS:
-                        lim = min(lim, bm[0] - (bs[0] + bs[2]) - md)
+                        lim = min(lim, bm[0] - (bs[0] + bs[2]) - md - space)
             else:
                 if bm[0] + EPS < bs[0] + bs[2] and bs[0] + EPS < bm[0] + bm[2]:
                     if bs[1] + bs[3] <= bm[1] + EPS:
-                        lim = min(lim, bm[1] - (bs[1] + bs[3]) - md)
+                        lim = min(lim, bm[1] - (bs[1] + bs[3]) - md - space)
     return max(lim, 0.0)
 
 
@@ -207,30 +285,32 @@ def _shift(boxes, ids, axis, delta):
     return out
 
 
-def _max_valid(fds, boxes, ids, axis, lim):
+def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE):
     """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
 
     Сначала проверяется сам предел; если он ломает геометрию — деление
     пополам. Возвращает (delta, причина отказа у границы | None).
     """
     nb = _shift(boxes, ids, axis, -lim)
-    if valid(nb, derive(fds, nb)) is None:
+    if valid(fds, nb, derive(fds, nb), art_rects(arts, nb), space) is None:
         return lim, None
     lo, hi = 0.0, lim
     for _ in range(60):
         mid = (lo + hi) / 2.0
         nb = _shift(boxes, ids, axis, -mid)
-        if valid(nb, derive(fds, nb)) is None:
+        if valid(fds, nb, derive(fds, nb), art_rects(arts, nb),
+                 space) is None:
             lo = mid
         else:
             hi = mid
     nb = _shift(boxes, ids, axis, -(lo + 1e-4))
-    return lo, valid(nb, derive(fds, nb))
+    return lo, valid(fds, nb, derive(fds, nb), art_rects(arts, nb), space)
 
 
 # --- 8c. Проходы и внешний цикл -----------------------------------------------
 
-def compact(fds, boxes, cols, rows, md_x, md_y, max_rounds=MAX_ROUNDS):
+def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
+            max_rounds=MAX_ROUNDS):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -240,7 +320,9 @@ def compact(fds, boxes, cols, rows, md_x, md_y, max_rounds=MAX_ROUNDS):
 
     boxes — {id: [x, y, w, h]} (чистые координаты входной раскладки);
     cols, rows — полосы (bands8.capture); md_x, md_y — минимальные
-    расстояния схемы (bands8.min_gap по входной раскладке).
+    расстояния схемы (bands8.min_gap по входной раскладке); arts — габариты
+    артефактов относительно своих элементов (bands8.artifact_offsets);
+    space — константа SPACE (запас пространства между объектами).
 
     Возвращает (boxes, log): log — [{'axis' ('h'|'v'), 'band', 'ids',
     'delta', 'why', 'boxes'}] — 'boxes' после сдвига (для анимации).
@@ -255,10 +337,10 @@ def compact(fds, boxes, cols, rows, md_x, md_y, max_rounds=MAX_ROUNDS):
             moved = 0
             for k in sorted(cols):
                 ids = cols[k]
-                lim = shift_limit(boxes, ids, 0, md_x)
+                lim = shift_limit(boxes, ids, 0, md_x, space)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 0, lim)
+                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space)
                 if d <= EPS:
                     continue
                 boxes = _shift(boxes, ids, 0, -d)
@@ -271,10 +353,10 @@ def compact(fds, boxes, cols, rows, md_x, md_y, max_rounds=MAX_ROUNDS):
             moved = 0
             for k in sorted(rows):
                 ids = rows[k]
-                lim = shift_limit(boxes, ids, 1, md_y)
+                lim = shift_limit(boxes, ids, 1, md_y, space)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 1, lim)
+                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space)
                 if d <= EPS:
                     continue
                 boxes = _shift(boxes, ids, 1, -d)
