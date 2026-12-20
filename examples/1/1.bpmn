@@ -123,7 +123,7 @@
     <bpmn:sequenceFlow id="Flow_00nx5ye" sourceRef="Activity_0ta7rb1" targetRef="Gateway_1hoyble" />
     <bpmn:sequenceFlow id="Flow_1fdiq3k" name="-" sourceRef="Gateway_03wbbyh" targetRef="Activity_1kvqvsf" />
     <bpmn:sequenceFlow id="Flow_11aj20p" sourceRef="Activity_1kvqvsf" targetRef="Activity_1ncukmy" />
-    <bpmn:sequenceFlow id="Flow_02y8rrt" name="-" sourceRef="Gateway_03ccdtu" targetRef="Gateway_104k39n" />
+    <bpmn:sequenceFlow id="Flow_02y8rrt" name="Отказ в согласовании документов заказчика" sourceRef="Gateway_03ccdtu" targetRef="Gateway_104k39n" />
     <bpmn:sequenceFlow id="Flow_0cu5ac5" name="-" sourceRef="Gateway_104k39n" targetRef="Activity_0713eoy" />
     <bpmn:sequenceFlow id="Flow_03otscp" sourceRef="Activity_0713eoy" targetRef="Gateway_1nvyevj" />
     <bpmn:sequenceFlow id="Flow_17t5ipl" name="+" sourceRef="Gateway_0nhx96n" targetRef="Activity_1y3b5gx" />
@@ -512,7 +512,7 @@
         <di:waypoint x="400" y="235" />
         <di:waypoint x="400" y="685" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="413" y="630" width="4" height="14" />
+          <dc:Bounds x="413" y="630" width="267" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_0cu5ac5_di" bpmnElement="Flow_0cu5ac5">
