@@ -42,6 +42,12 @@ CORRIDOR_MIN = 8.0      # g — пустой коридор (базовый ра
 TEXT_PAD = 10.0           # поле вокруг имени задачи внутри фигуры
 ARTIFACT_TEXT_PAD = 8.0   # поле вокруг текста сноски внутри рамки
 ARTIFACT_LABEL_GAP = 4.0  # зазор между фигурой объекта данных и подписью
+# метрика текста сноски — по рендеру bpmn.io: Arial 12px (шаг строки 14.4,
+# ширина символа ≈ 6.0–6.8 — берём 6.5 консервативно; перенос по ширине
+# LABEL_MAX_W = 90 = 13 символов; так переносы совпадают с рендером, и текст
+# помещается в рамку сноски)
+ANNOT_CHAR_W = 6.5
+ANNOT_LINE_H = 14.4
 TEXT_INSIDE_TAGS = {'task', 'userTask', 'serviceTask', 'scriptTask',
                     'manualTask', 'sendTask', 'receiveTask', 'callActivity'}
 
@@ -452,8 +458,12 @@ def assign_roles(diagram, elems, branch):
 def artifact_size(diagram, aid):
     """Габарит артефакта (форма + подпись) по тексту — для кольца резерва.
 
-    * сноска (textAnnotation): рамка = текст (plate_size) плюс поле
-      ARTIFACT_TEXT_PAD со всех сторон; подписи-метки нет — текст внутри;
+    * сноска (textAnnotation): рамка = текст плюс поле ARTIFACT_TEXT_PAD со
+      всех сторон; текст — по метрике рендера сносок (Arial 12px: шаг
+      строки ANNOT_LINE_H = 14.4, ширина символа ANNOT_CHAR_W = 6.5,
+      перенос по ширине LABEL_MAX_W = 90 = 13 символов) — так переносы
+      совпадают с рендером и текст помещается в рамку; подписи-метки нет —
+      текст внутри;
     * объект данных (dataObjectReference): фигура — из DI (значок),
       подпись — имя по тексту (plate_size), по центру под фигурой с
       зазором ARTIFACT_LABEL_GAP.
@@ -464,9 +474,10 @@ def artifact_size(diagram, aid):
     if art['tag'] == 'textAnnotation':
         text = (art.get('text') or '').strip()
         if text:
-            tw, th, _lines = plate_size(text)
-            sw = tw + 2 * ARTIFACT_TEXT_PAD
-            sh = th + 2 * ARTIFACT_TEXT_PAD
+            lines = text_lines(text, LABEL_MAX_W, ANNOT_CHAR_W)
+            sw = max(len(ln) for ln in lines) * ANNOT_CHAR_W \
+                + 2 * ARTIFACT_TEXT_PAD
+            sh = len(lines) * ANNOT_LINE_H + 2 * ARTIFACT_TEXT_PAD
         else:                             # пустая сноска — как в DI
             sw, sh = b['w'], b['h']
         return {'w': sw, 'h': sh,
@@ -1521,16 +1532,17 @@ def plate_size(text):
     return w, h, lines
 
 
-def text_lines(text, max_w):
+def text_lines(text, max_w, char_w=None):
     """Строки текста, свёрнутые по ширине max_w (перенос по словам).
 
-    Слово не рвётся; cap — сколько символов влезает в max_w (CHAR_W).
+    Слово не рвётся; cap — сколько символов влезает в max_w (char_w —
+    ширина символа, по умолчанию CHAR_W метрики подписей).
     Для имени задачи внутри фигуры: max_w = ширина фигуры − 2·TEXT_PAD.
     """
     words = text.split()
     if not words:
         return []
-    cap = max(1, int(max_w / CHAR_W))
+    cap = max(1, int(max_w / (char_w or CHAR_W)))
     return wrap_words(words, cap)
 
 

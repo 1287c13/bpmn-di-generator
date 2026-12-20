@@ -31,8 +31,12 @@
   фигуры (минус поле `TEXT_PAD = 10` с каждой стороны), строки × `LINE_H`
   плюс поле; фигура не становится меньше формы из DI:
   `h = max(h_DI, строки·LINE_H + 2·TEXT_PAD)`;
-* сноска (`textAnnotation`) — рамка равна тексту: `plate_size(текст)` плюс
-  поле `ARTIFACT_TEXT_PAD = 8`; пустая сноска — как в DI;
+* сноска (`textAnnotation`) — рамка равна тексту плюс поле
+  `ARTIFACT_TEXT_PAD = 8`; текст — по метрике рендера сносок (bpmn.io
+  рисует текст сноски Arial 12px: шаг строки `ANNOT_LINE_H = 14.4`, ширина
+  символа `ANNOT_CHAR_W = 6.5` консервативно (≈ 6.0–6.8), перенос по
+  `LABEL_MAX_W = 90` = 13 символов) — переносы совпадают с рендером, и
+  текст помещается в рамку; пустая сноска — как в DI;
 * объект данных — значок из исходной схемы (DI) и подпись по имени
   (`plate_size`) по центру под фигурой с зазором `ARTIFACT_LABEL_GAP = 4`;
 * события и шлюзы — форма из исходной схемы (их имена — внешние подписи
@@ -71,8 +75,12 @@ element_size(e):
 
 artifact_size(a):
     если a — сноска (textAnnotation):             # рамка = текст + поле
-        (tw, th) := plate_size(текст(a)) ; if пусто — как в DI
-        вернуть {w: tw + 2·ARTIFACT_TEXT_PAD, h: th + 2·ARTIFACT_TEXT_PAD}
+        lines := text_lines(текст(a), LABEL_MAX_W, ANNOT_CHAR_W)
+        #   метрика рендера сносок: Arial 12px — ANNOT_CHAR_W = 6.5,
+        #   ANNOT_LINE_H = 14.4; перенос по 90 = 13 символов
+        if текст пуст — как в DI
+        вернуть {w: maxlen(lines)·ANNOT_CHAR_W + 2·ARTIFACT_TEXT_PAD,
+                 h: len(lines)·ANNOT_LINE_H + 2·ARTIFACT_TEXT_PAD}
     иначе (объект данных):                        # значок из DI + подпись
         значок := BPMNShape / dc:Bounds
         (lw, lh) := plate_size(имя(a))
