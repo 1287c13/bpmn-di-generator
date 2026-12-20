@@ -1843,7 +1843,9 @@ def waypoints_geo(fd, t, boxes):
     bb (обводная ветка между шлюзами): горизонталь идёт под всеми, кого
     ветка обходит, — под боксами, что пересекают её по x и стоят выше
     общего низа концов (задача между шлюзами и т.п.), — с запасом вниз
-    LINE_BAND + ARTIFACT_RING = 18 от самого нижнего.
+    max(LINE_BAND + ARTIFACT_RING, SPACE) от самого нижнего: резерв
+    ячейки, но не меньше клиренса шага 8 (линия не ближе SPACE к чужому
+    боксу — иначе геометрия невалидна и сжатие полос не идёт).
     """
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
@@ -1862,7 +1864,7 @@ def waypoints_geo(fd, t, boxes):
             if other[0] < x1 and other[0] + other[2] > x0 \
                     and other[1] < gw_bottom:
                 bot = max(bot, other[1] + other[3])
-        yb = bot + LINE_BAND + ARTIFACT_RING
+        yb = bot + max(LINE_BAND + ARTIFACT_RING, SPACE)
         wps = [first, (first[0], yb), (last[0], yb), last]
     else:
         wps = [first, last]
@@ -2181,6 +2183,58 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
     return boxes, log
 
 
+def _bands_gap(boxes, prev_ids, ids, axis):
+    """Минимальный зазор между соседними полосами (prev → cur) по оси.
+
+    Пары — элементы с перекрытием проекций на другую ось, где элемент
+    предыдущей полосы слева (сверху). None — таких пар нет.
+    """
+    best = None
+    for m in ids:
+        bm = boxes[m]
+        for s in prev_ids:
+            bs = boxes[s]
+            if axis == 0:
+                if bm[1] + EPS < bs[1] + bs[3] and bs[1] + EPS < bm[1] + bm[3] \
+                        and bs[0] + bs[2] <= bm[0] + EPS:
+                    gap = bm[0] - (bs[0] + bs[2])
+                    best = gap if best is None else min(best, gap)
+            else:
+                if bm[0] + EPS < bs[0] + bs[2] and bs[0] + EPS < bm[0] + bm[2] \
+                        and bs[1] + bs[3] <= bm[1] + EPS:
+                    gap = bm[1] - (bs[1] + bs[3])
+                    best = gap if best is None else min(best, gap)
+    return best
+
+
+def align_gaps(boxes, cols, rows, md_x, md_y, space=SPACE):
+    """Выравнивание зазоров после сжатия (шаг 8): «примерзшие» — раздвинуть.
+
+    Полоса, которую нельзя двигать (зазор до соседней полосы уже меньше
+    md + SPACE), «примерзает» с промежуточным зазором: например, полоса
+    выше ушла, зазор вырос с md до md + 18, а полоса не может ни подойти
+    (зазор станет меньше md + SPACE), ни отойти (сдвиги только к началу).
+    Зазор между соседними полосами — либо исходный md, либо md + SPACE:
+    промежуточный раздвигается до md + SPACE — полоса (и все следующие)
+    сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
+    """
+    boxes = {k: list(v) for k, v in boxes.items()}
+    for axis, maps, md in ((0, cols, md_x), (1, rows, md_y)):
+        keys = sorted(maps)
+        for i in range(1, len(keys)):
+            gap = _bands_gap(boxes, maps[keys[i - 1]], maps[keys[i]], axis)
+            if gap is None or gap <= md + EPS:
+                continue                     # исходный зазор — не трогаем
+            target = md + space
+            if gap >= target - EPS:
+                continue                     # уже не меньше md + SPACE
+            delta = target - gap
+            for kk in keys[i:]:
+                for eid in maps[kk]:
+                    boxes[eid][axis] += delta
+    return boxes
+
+
 def move_artifacts(places, boxes0, boxes):
     """Артефакты едут со своим элементом: смещение = смещению элемента."""
     out = {}
@@ -2215,10 +2269,22 @@ def label_geo(boxes, flows, msg_flows, assoc, places):
             'W': W, 'H': H}
 
 
+class LabelNoPlace(ValueError):
+    """Подпись не находит места на чистой геометрии (шаг 8, 8e)."""
+
+    def __init__(self, lab):
+        super().__init__('labels: no place for %s %r'
+                         % (lab['id'], lab['text']))
+        self.lab = lab
+
+
 def place_labels_geo(diagram, items, geo):
     """Подписи на чистой геометрии: те же сбор и кандидаты шага 7
-    (collect_labels, candidates), без роста ячеек — сетки уже нет;
-    берётся первый валидный кандидат.
+    (collect_labels, candidates); берётся первый валидный кандидат.
+
+    Если ни один кандидат не валиден — LabelNoPlace (лаб): вызывающий
+    (geometry_geo) раздвигает полосу подписи и повторяет проход — тесная
+    геометрия раздвигается (как рост ячейки шага 7).
 
     Возвращает [{kind, id, text, w, h, lines, rect, place}] — как labels7.
     """
@@ -2232,8 +2298,7 @@ def place_labels_geo(diagram, items, geo):
                 chosen = (name, rect)
                 break
         if chosen is None:
-            raise ValueError('labels: no place for %s %r'
-                             % (lab['id'], lab['text']))
+            raise LabelNoPlace(lab)
         placed[lab['id']] = chosen[1]
         out.append({'kind': lab['kind'], 'id': lab['id'],
                     'text': lab['text'], 'w': lab['w'], 'h': lab['h'],
@@ -2242,21 +2307,108 @@ def place_labels_geo(diagram, items, geo):
     return out
 
 
-def geometry_geo(diagram, items, fds, boxes, places0, boxes0):
+def _band_span(ids, boxes, axis):
+    """Протяжённость полосы по оси (0 — X, 1 — Y): max(конец) − min(начало)."""
+    if not ids:
+        return 0.0
+    lo = min(boxes[i][axis] for i in ids)
+    hi = max(boxes[i][axis] + boxes[i][axis + 2] for i in ids)
+    return hi - lo
+
+
+def _band_of_point(ids_map, boxes, axis, value):
+    """Полоса (столбец/строка), в чей интервал попадает координата.
+
+    Интервал полосы — [min, max(конец)] её элементов по оси. Если точка вне
+    всех интервалов — ближайшая полоса.
+    """
+    best = None
+    best_dist = None
+    for k, ids in ids_map.items():
+        lo = min(boxes[i][axis] for i in ids)
+        hi = max(boxes[i][axis] + boxes[i][axis + 2] for i in ids)
+        if lo - EPS <= value <= hi + EPS:
+            return k
+        dist = lo - value if value < lo else value - hi
+        if best_dist is None or dist < best_dist:
+            best, best_dist = k, dist
+    return best
+
+
+def _grow_label_band(lab, geo, boxes, cols, rows, granted):
+    """Раздвинуть тесную геометрию под подпись (шаг 8, как рост ячейки 7).
+
+    Правило шага 7 «подпись помещается в свою ячейку: width[c] ≥ w,
+    height[r] ≥ h» на чистой координатах: полоса подписи (столбец/строка,
+    куда попадает центр её предпочтительного кандидата) должна быть не уже
+    подписи; если уже — полоса расширяется до подписи: все полосы правее
+    (ниже) сдвигаются на недостающее. granted — уже выданные полосам
+    размеры ({('h'|'v', полоса): размер}), чтобы полоса не росла дважды.
+
+    Возвращает раздвинутые boxes | None (раздвигать некуда — полоса и так
+    не уже подписи: место занято линиями/боксами, не шириной полосы).
+    """
+    cand = candidates(lab, geo)
+    if not cand:
+        return None
+    rect = cand[0][1]
+    cx, cy = rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0
+    for axis, key, maps, value, need in (
+            (0, 'h', cols, cx, lab['w']),
+            (1, 'v', rows, cy, lab['h'])):
+        if not maps:
+            continue
+        k = _band_of_point(maps, boxes, axis, value)
+        if k is None:
+            continue
+        span = max(_band_span(maps[k], boxes, axis), granted.get((key, k), 0.0))
+        if need <= span + EPS:
+            continue
+        delta = need - span
+        granted[(key, k)] = need
+        out = {i: list(b) for i, b in boxes.items()}
+        for kk, ids in maps.items():
+            if kk <= k:
+                continue
+            for i in ids:
+                out[i][axis] += delta
+        return out
+    return None
+
+
+def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
+                 cols=None, rows=None, max_passes=MAX_PASSES):
     """Полная геометрия раскладки по чистым координатам (для DI-слоя):
 
     линии тока (derive_geo), артефакты (едут со своим элементом),
     потоки сообщений и ассоциации (шаг 6), подписи (заново, как шаг 7).
+
+    Подписи ставятся по правилам шага 7 — с раздвижением: если подпись не
+    находит валидного кандидата, полоса подписи расширяется до её ширины
+    (высоты), полосы правее (ниже) сдвигаются, геометрия пересчитывается
+    и проход повторяется до стабилизации. cols, rows — полосы (capture,
+    шаг 8); без них раздвигать нечем — ошибка подписи пробрасывается.
     """
-    bt = {k: tuple(v) for k, v in boxes.items()}
-    flows = derive_geo(fds, boxes)
-    places = move_artifacts(places0, boxes0, boxes)
-    msg = route_message_flows(diagram, bt)
-    assoc = association_lines(diagram, bt, places)
-    geo = label_geo(bt, flows, msg, assoc, places)
-    labels = place_labels_geo(diagram, items, geo)
-    return {'boxes': bt, 'flows': flows, 'msg_flows': msg,
-            'assoc': assoc, 'places': places, 'labels': labels}
+    boxes = {k: list(v) for k, v in boxes.items()}
+    granted = {}
+    for _ in range(max_passes):
+        bt = {k: tuple(v) for k, v in boxes.items()}
+        flows = derive_geo(fds, boxes)
+        places = move_artifacts(places0, boxes0, boxes)
+        msg = route_message_flows(diagram, bt)
+        assoc = association_lines(diagram, bt, places)
+        geo = label_geo(bt, flows, msg, assoc, places)
+        try:
+            labels = place_labels_geo(diagram, items, geo)
+        except LabelNoPlace as exc:
+            grown = _grow_label_band(exc.lab, geo, boxes, cols, rows, granted)
+            if grown is None:
+                raise
+            boxes = grown
+            continue
+        return {'boxes': bt, 'flows': flows, 'msg_flows': msg,
+                'assoc': assoc, 'places': places, 'labels': labels}
+    raise ValueError('labels: no stabilization in %d passes' % max_passes)
 
 
 # ============================================================================
@@ -2335,7 +2487,11 @@ def layout_structure(diagram, sp_id=None):
     roles_of = {it['id']: it['role'] for it in items}
     boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts,
                              roles=roles_of, lane_gap=LANE_GAP)
-    geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0)
+    boxes_f = align_gaps(boxes_f, cols, rows, md_x, md_y)   # примерзшие зазоры
+    # подписи шага 8 — с раздвижением: подпись не помещается — полоса
+    # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
+    geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0,
+                        cols=cols, rows=rows)
     parts = {it['id']: it['layout'] for it in items if it.get('layout')}
     return {'geom': geom, 'items': items, 'parts': parts}
 

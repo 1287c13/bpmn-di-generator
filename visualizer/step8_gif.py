@@ -278,7 +278,8 @@ def main(probe_only=False):
         return
 
     states = [boxes0] + [e['boxes'] for e in log]
-    geoms = [bands8.geometry(diagram, items, fds, st, places0, boxes0)
+    geoms = [bands8.geometry(diagram, items, fds, st, places0, boxes0,
+                             cols, rows)
              for st in states]
     bbox0 = content_bbox(geoms[0])
     plan = make_plan(bbox0)
