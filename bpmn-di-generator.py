@@ -38,6 +38,13 @@ LINE_BAND = 8.0         # L — полоса резерва линий (над �
 ARTIFACT_GAP = 8.0      # G — мин. зазор между артефактом и объектом
 CORRIDOR_MIN = 8.0      # g — пустой коридор (базовый размер ячейки сетки)
 
+# --- шаг 3: размеры по тексту ------------------------------------------------
+TEXT_PAD = 10.0           # поле вокруг имени задачи внутри фигуры
+ARTIFACT_TEXT_PAD = 8.0   # поле вокруг текста сноски внутри рамки
+ARTIFACT_LABEL_GAP = 4.0  # зазор между фигурой объекта данных и подписью
+TEXT_INSIDE_TAGS = {'task', 'userTask', 'serviceTask', 'scriptTask',
+                    'manualTask', 'sendTask', 'receiveTask', 'callActivity'}
+
 # --- шаг 4: линии тока -----------------------------------------------------
 VISUAL_INDENT = 12.5    # v прототипа (поле ячейки); подпись first + (v/2, v/2)
 
@@ -70,6 +77,8 @@ SUBPROCESS_HEADER = 2 * OFFSET + LINE_H  # полоса имени сверху 
 EPS = 1e-6              # порог сравнения координат
 MIN_SIZE = CORRIDOR_MIN  # g — пустой коридор (шаг 5)
 POOL_HEADER = 30.0      # ширина шапки пула (полоса Participant слева)
+POOL_PAD = 20.0         # отступ содержимого от линий пула и дорожек
+LANE_GAP = 2 * POOL_PAD  # мин. зазор между содержимым соседних дорожек
 
 # ============================================================================
 # Модель схемы: разбор BPMN XML — структура процесса и исходный DI-слой
@@ -370,9 +379,12 @@ def element_size(diagram, eid):
     (subprocess_size); сама раскладка возвращается в 'layout' и потом
     встаёт внутренностями в бокс подпроцесса (build_di_layer).
 
-    TODO: считать размер обычного элемента по правилам текста (шрифт,
-        переносы, отступы); подписи артефактов, событий и шлюзов входят в
-        расчёт, подписи стрелок — нет.
+    Задача (имя внутри фигуры): размер пересчитывается по тексту имени —
+    плашка plate_size (перенос по словам, LABEL_MAX_W) плюс поле TEXT_PAD с
+    каждой стороны; фигура не становится меньше формы из DI:
+    w = max(w_DI, w_текста + 2·TEXT_PAD), h = max(h_DI, h_текста + 2·TEXT_PAD).
+    У событий и шлюзов имя — внешняя подпись (её ставит шаг 7), их размер —
+    форма из DI; подписи стрелок в расчёт не входят.
     """
     if diagram.nodes[eid]['tag'] == 'subProcess':
         child = layout_structure(diagram, eid)       # рекурсия: стек вызовов
@@ -380,9 +392,15 @@ def element_size(diagram, eid):
         size['layout'] = child
         return size
     b = diagram.di_shapes[eid]
+    w, h = b['w'], b['h']
+    node = diagram.nodes[eid]
+    if node['tag'] in TEXT_INSIDE_TAGS and (node['name'] or '').strip():
+        tw, th, _lines = plate_size(node['name'].strip())
+        w = max(w, tw + 2 * TEXT_PAD)
+        h = max(h, th + 2 * TEXT_PAD)
     return {
-        'w': b['w'], 'h': b['h'],
-        'shape': {'dx': 0.0, 'dy': 0.0, 'w': b['w'], 'h': b['h']},
+        'w': w, 'h': h,
+        'shape': {'dx': 0.0, 'dy': 0.0, 'w': w, 'h': h},
         'label': None,
     }
 
@@ -423,25 +441,43 @@ def assign_roles(diagram, elems, branch):
 
 
 def artifact_size(diagram, aid):
-    """Габарит артефакта (форма ∪ подпись) из DI-слоя — для кольца резерва."""
+    """Габарит артефакта (форма + подпись) по тексту — для кольца резерва.
+
+    * сноска (textAnnotation): рамка = текст (plate_size) плюс поле
+      ARTIFACT_TEXT_PAD со всех сторон; подписи-метки нет — текст внутри;
+    * объект данных (dataObjectReference): фигура — из DI (значок),
+      подпись — имя по тексту (plate_size), по центру под фигурой с
+      зазором ARTIFACT_LABEL_GAP.
+    Возвращает {'w', 'h', 'shape': {dx, dy, w, h}, 'label': {dx, dy, w, h}|None}.
+    """
+    art = diagram.artifacts[aid]
     b = diagram.di_shapes[aid]
-    sx, sy, sw, sh = b['x'], b['y'], b['w'], b['h']
-    x0, y0, x1, y1 = sx, sy, sx + sw, sy + sh
-    label_rect = None
-    if b.get('label_w') is not None:
-        label_rect = (b['label_x'], b['label_y'], b['label_w'], b['label_h'])
-        x0, y0 = min(x0, label_rect[0]), min(y0, label_rect[1])
-        x1 = max(x1, label_rect[0] + label_rect[2])
-        y1 = max(y1, label_rect[1] + label_rect[3])
-    label = None
-    if label_rect is not None:
-        lx, ly, lw, lh = label_rect
-        label = {'dx': lx - x0, 'dy': ly - y0, 'w': lw, 'h': lh}
-    return {
-        'w': x1 - x0, 'h': y1 - y0,
-        'shape': {'dx': sx - x0, 'dy': sy - y0, 'w': sw, 'h': sh},
-        'label': label,
-    }
+    if art['tag'] == 'textAnnotation':
+        text = (art.get('text') or '').strip()
+        if text:
+            tw, th, _lines = plate_size(text)
+            sw = tw + 2 * ARTIFACT_TEXT_PAD
+            sh = th + 2 * ARTIFACT_TEXT_PAD
+        else:                             # пустая сноска — как в DI
+            sw, sh = b['w'], b['h']
+        return {'w': sw, 'h': sh,
+                'shape': {'dx': 0.0, 'dy': 0.0, 'w': sw, 'h': sh},
+                'label': None}
+    sw, sh = b['w'], b['h']               # значок объекта данных — из DI
+    name = (art.get('name') or '').strip()
+    if not name:
+        return {'w': sw, 'h': sh,
+                'shape': {'dx': 0.0, 'dy': 0.0, 'w': sw, 'h': sh},
+                'label': None}
+    lw, lh, _lines = plate_size(name)
+    ldx = (sw - lw) / 2.0                 # подпись — по центру под фигурой
+    ldy = sh + ARTIFACT_LABEL_GAP
+    x0 = min(0.0, ldx)
+    w = max(sw, ldx + lw) - x0
+    h = ldy + lh
+    return {'w': w, 'h': h,
+            'shape': {'dx': -x0, 'dy': 0.0, 'w': sw, 'h': sh},
+            'label': {'dx': ldx - x0, 'dy': ldy, 'w': lw, 'h': lh}}
 
 
 def element_artifacts(diagram, elems):
@@ -1804,8 +1840,10 @@ def flow_type_geo(fd, boxes):
 def waypoints_geo(fd, t, boxes):
     """Ломаная типа t по боксам (формулы A8–A9); нулевые отрезки убираются.
 
-    bb в примере не встречается; в чистой геометрии y_bb — низ нижнего из
-    концов плюс запас резерва ячейки (LINE_BAND + ARTIFACT_RING = 18).
+    bb (обводная ветка между шлюзами): горизонталь идёт под всеми, кого
+    ветка обходит, — под боксами, что пересекают её по x и стоят выше
+    общего низа концов (задача между шлюзами и т.п.), — с запасом вниз
+    LINE_BAND + ARTIFACT_RING = 18 от самого нижнего.
     """
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
@@ -1815,8 +1853,16 @@ def waypoints_geo(fd, t, boxes):
     elif t in ('rb', 'rt'):
         wps = [first, (last[0], first[1]), last]
     elif t == 'bb':
-        yb = max(src[1] + src[3], tgt[1] + tgt[3]) \
-            + LINE_BAND + ARTIFACT_RING
+        gw_bottom = max(src[1] + src[3], tgt[1] + tgt[3])
+        x0, x1 = sorted((first[0], last[0]))
+        bot = gw_bottom
+        for other in boxes.values():
+            if other is src or other is tgt:
+                continue
+            if other[0] < x1 and other[0] + other[2] > x0 \
+                    and other[1] < gw_bottom:
+                bot = max(bot, other[1] + other[3])
+        yb = bot + LINE_BAND + ARTIFACT_RING
         wps = [first, (first[0], yb), (last[0], yb), last]
     else:
         wps = [first, last]
@@ -2035,8 +2081,38 @@ def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE):
                          space)
 
 
+def _lane_limit(boxes, ids, arts, roles, lane_gap):
+    """Предел подъёма полосы по дорожкам: не заходить в дорожки выше.
+
+    Полоса (все элементы одной строки слота — одной роли) поднимается не
+    выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
+    роли (боксы и габариты их артефактов): линия-разделитель дорожек
+    проходит посередине зазора и не пересекает элементы. None — дорожек
+    выше нет.
+    """
+    role = roles[ids[0]]
+    rects = art_rects(arts, boxes)
+    top = min(boxes[i][1] for i in ids)
+    for host, r in rects:
+        if host in ids:
+            top = min(top, r[1])
+    bottom = None
+    for eid, rl in roles.items():
+        if rl >= role:
+            continue
+        b = boxes[eid]
+        val = b[1] + b[3]
+        for host, r in rects:
+            if host == eid:
+                val = max(val, r[1] + r[3])
+        bottom = val if bottom is None else max(bottom, val)
+    if bottom is None:
+        return None
+    return top - bottom - lane_gap
+
+
 def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
-            max_rounds=MAX_ROUNDS):
+            max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -2049,6 +2125,11 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
     схемы (min_gap по входной раскладке); arts — габариты артефактов
     относительно своих элементов (artifact_offsets); space — константа
     SPACE (запас пространства между объектами).
+
+    roles — {id: роль} (дорожка элемента), lane_gap — мин. зазор между
+    содержимым соседних дорожек: вертикальный проход не поднимает полосу
+    выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
+    роли (_lane_limit) — дорожки остаются разделимыми.
 
     Возвращает (boxes, log): log — [{'axis' ('h'|'v'), 'band', 'ids',
     'delta', 'why', 'boxes'}] — 'boxes' после сдвига (для анимации).
@@ -2080,6 +2161,10 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
             for k in sorted(rows):
                 ids = rows[k]
                 lim = shift_limit(boxes, ids, 1, md_y, space)
+                if roles is not None:
+                    lane_lim = _lane_limit(boxes, ids, arts, roles, lane_gap)
+                    if lane_lim is not None:
+                        lim = min(lim, lane_lim)
                 if lim <= EPS:
                     continue
                 d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space)
@@ -2247,7 +2332,9 @@ def layout_structure(diagram, sp_id=None):
     md_y = min_gap(boxes0, 1)
     places0 = geometry(state_f, diagram, grid, items)['places']
     arts = artifact_offsets(places0, boxes0)
-    boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts)
+    roles_of = {it['id']: it['role'] for it in items}
+    boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts,
+                             roles=roles_of, lane_gap=LANE_GAP)
     geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0)
     parts = {it['id']: it['layout'] for it in items if it.get('layout')}
     return {'geom': geom, 'items': items, 'parts': parts}
@@ -2262,12 +2349,15 @@ def pool_shapes(diagram, items, geom):
     """Пул (Participant) и дорожки — рамка вокруг финальной раскладки.
 
     Пул и дорожки — отдельная тема (в шаги 1–8 не входит; TODO —
-    полноценный шаг «пул и дорожки»). Здесь простая рамка:
-      * дорожка роли — вертикальный диапазон её элементов (боксы и их
-        артефакты); граница соседних дорожек — середина зазора между
-        диапазонами (при перекрытии — середина перекрытия);
-      * пул — габарит всего содержимого плюс шапка POOL_HEADER слева
-        (полоса имени участника, как в исходных схемах).
+    полноценный шаг «пул и дорожки»). Рамка по финальной раскладке:
+      * дорожка роли — вертикальный диапазон её содержимого (боксы,
+        артефакты, подписи элементов); граница соседних дорожек — середина
+        зазора между диапазонами (зазор ≥ LANE_GAP обеспечен шагом 8:
+        _lane_limit не пускает полосу в чужие дорожки);
+      * содержимое отстоит от линий пула и дорожек на POOL_PAD: рамка
+        дорожек — габарит содержимого плюс POOL_PAD со всех сторон;
+      * пул — рамка дорожек плюс шапка POOL_HEADER слева (полоса имени
+        участника, как в исходных схемах).
     Возвращает {'laneSet': {...}, lane_id: {...}} — ключ 'laneSet'
     соответствует фигуре Participant в DI-слое (generate_di_layer_xml).
     """
@@ -2283,6 +2373,13 @@ def pool_shapes(diagram, items, geom):
             art = pl['art']
             band[0] = min(band[0], pl['y'])
             band[1] = max(band[1], pl['y'] + art['h'])
+    role_of = {it['id']: it['role'] for it in items}
+    for lab in geom['labels']:                # подписи элементов — в дорожку
+        if lab['kind'] == 'element' and lab['id'] in role_of:
+            r = lab['rect']
+            band = roles[role_of[lab['id']]]
+            band[0] = min(band[0], r[1])
+            band[1] = max(band[1], r[1] + r[3])
     xs0, ys0, xs1, ys1 = content_bbox(geom)
     n = len(diagram.lanes)
     bands = []
@@ -2291,15 +2388,18 @@ def pool_shapes(diagram, items, geom):
             bands.append(list(roles[k]))
         else:                     # пустая дорожка — нулевой высоты
             bands.append([bands[-1][1] if bands else ys0] * 2)
-    bounds = [ys0]
+    bounds = [ys0 - POOL_PAD]
     for k in range(n - 1):
         bounds.append((bands[k][1] + bands[k + 1][0]) / 2.0)
-    bounds.append(ys1)
-    out = {'laneSet': {'x': xs0 - POOL_HEADER, 'y': ys0,
-                       'w': (xs1 - xs0) + POOL_HEADER, 'h': ys1 - ys0}}
+    bounds.append(ys1 + POOL_PAD)
+    lane_x = xs0 - POOL_PAD
+    lane_w = (xs1 - xs0) + 2 * POOL_PAD
+    out = {'laneSet': {'x': lane_x - POOL_HEADER, 'y': bounds[0],
+                       'w': lane_w + POOL_HEADER,
+                       'h': bounds[-1] - bounds[0]}}
     for k, lane in enumerate(diagram.lanes):
-        out[lane['id']] = {'x': xs0, 'y': bounds[k],
-                           'w': xs1 - xs0, 'h': bounds[k + 1] - bounds[k]}
+        out[lane['id']] = {'x': lane_x, 'y': bounds[k],
+                           'w': lane_w, 'h': bounds[k + 1] - bounds[k]}
     return out
 
 

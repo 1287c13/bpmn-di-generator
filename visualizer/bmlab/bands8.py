@@ -87,8 +87,18 @@ def waypoints(fd, t, boxes):
     elif t in ('rb', 'rt'):
         wps = [first, (last[0], first[1]), last]
     elif t == 'bb':
-        yb = max(src[1] + src[3], tgt[1] + tgt[3]) \
-            + grid3.LINE_BAND + grid3.ARTIFACT_RING
+        # обводная ветка: горизонталь — под всеми, кого обходит (боксы,
+        # пересекающие её по x и стоящие выше общего низа концов)
+        gw_bottom = max(src[1] + src[3], tgt[1] + tgt[3])
+        x0, x1 = sorted((first[0], last[0]))
+        bot = gw_bottom
+        for other in boxes.values():
+            if other is src or other is tgt:
+                continue
+            if other[0] < x1 and other[0] + other[2] > x0 \
+                    and other[1] < gw_bottom:
+                bot = max(bot, other[1] + other[3])
+        yb = bot + grid3.LINE_BAND + grid3.ARTIFACT_RING
         wps = [first, (first[0], yb), (last[0], yb), last]
     else:
         wps = [first, last]
