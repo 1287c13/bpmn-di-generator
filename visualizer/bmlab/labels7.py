@@ -8,6 +8,8 @@ docs/step-07-labels.md, псевдокод — pseudocode/step-07-labels.md.
 артефакты в кольцах. Всё считается по правилам шагов 1–6.
 
 Что размещается (подписи):
+  * элемента — имя события или шлюза (внешняя подпись-метка BPMN):
+    рядом с элементом — снизу, сверху, справа или слева (первое свободное);
   * ветки шлюза — имя sequence flow, исходящего из шлюза: первая ветка
     (первая исходящая связь в XML) — рядом с выходом из шлюза; не первая —
     рядом со вторым waypoint (первый изгиб стрелки); если изгиба нет
@@ -18,9 +20,8 @@ docs/step-07-labels.md, псевдокод — pseudocode/step-07-labels.md.
     правило — на случай, если имя задано).
 
 Подписи задач и подпроцессов не размещаются: в BPMN имя задачи — внутри
-фигуры, внешней подписи (метки) у задач нет. Подписи событий и шлюзов уже
-входят в габарит элемента (шаг 3), тексты артефактов рисуются с
-артефактом.
+фигуры, внешней подписи (метки) у задач нет. Габарит элемента — его форма
+(шаг 3); тексты артефактов рисуются с артефактом.
 
 Размер подписи — `plate_size(text)`: ширина плашки ограничена константой
 LABEL_MAX_W (150 ед. = 22 символа); слова набиваются в строку жадно, слово,
@@ -139,15 +140,25 @@ def geometry(state, diagram, grid, items):
             'xs': xs, 'ys': ys, 'W': xs[-1], 'H': ys[-1]}
 
 
-def collect_labels(diagram, geo):
+def collect_labels(diagram, items, geo):
     """Подписи шага: размер (plate_size), вид, текст, якорь.
 
-    Порядок: линии тока (XML) → потоки сообщений (XML) → ассоциации (XML).
-    Подписи задач/подпроцессов не собираются — у задач в BPMN внешней
-    подписи нет (имя — внутри фигуры); подписи событий и шлюзов уже в
-    габарите элемента (шаг 3).
+    Порядок: элементы (события и шлюзы — их внешние подписи-имена; порядок
+    постановки шага 3) → линии тока (XML) → потоки сообщений (XML) →
+    ассоциации (XML). Подписи задач/подпроцессов не собираются — у задач в
+    BPMN внешней подписи нет (имя — внутри фигуры).
     """
     out = []
+    for it in grid3.placement_order(items):
+        tag = it['tag']
+        if 'Event' not in tag and 'Gateway' not in tag:
+            continue                    # у задач внешней подписи нет
+        name = (diagram.nodes[it['id']]['name'] or '').strip()
+        if not name:
+            continue
+        w, h, lines = plate_size(name)
+        out.append({'kind': 'element', 'id': it['id'], 'text': name,
+                    'w': w, 'h': h, 'lines': lines})
     for f in geo['flows']:
         name = (f.get('name') or '').strip()
         if not name:
@@ -248,9 +259,21 @@ def assoc_candidates(p0, p1, w, h):
 
 
 def candidates(lab, geo):
-    """Кандидаты места подписи (по виду) — список (имя, прямоугольник)."""
+    """Кандидаты места подписи (по виду) — список (имя, прямоугольник).
+
+    Подпись элемента (событие, шлюз) — рядом с формой: снизу по центру,
+    сверху, справа, слева (первая свободная сторона); зазор OFFSET.
+    """
     kind = lab['kind']
     w, h = lab['w'], lab['h']
+    if kind == 'element':
+        bx = geo['boxes'][lab['id']]
+        cx = bx[0] + bx[2] / 2.0
+        cy = bx[1] + bx[3] / 2.0
+        return [('bottom', (cx - w / 2.0, bx[1] + bx[3] + OFFSET, w, h)),
+                ('top', (cx - w / 2.0, bx[1] - OFFSET - h, w, h)),
+                ('right', (bx[0] + bx[2] + OFFSET, cy - h / 2.0, w, h)),
+                ('left', (bx[0] - OFFSET - w, cy - h / 2.0, w, h))]
     if kind == 'flow':
         wps = lab['waypoints']
         if lab['first'] or len(wps) == 2:           # без изгиба — как первая
@@ -323,7 +346,7 @@ def place_labels(state, diagram, grid, items):
     grows = 0
     for _pass_no in range(MAX_PASSES):
         geo = geometry(state, diagram, grid, items)
-        labels = collect_labels(diagram, geo)
+        labels = collect_labels(diagram, items, geo)
         placed = {}
         records = []
         grow = None
