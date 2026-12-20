@@ -270,7 +270,12 @@ def main(probe_only=False):
     md_y = bands8.min_gap(boxes0, 1)
     places0 = labels7.geometry(state_f, diagram, grid, items)['places']
     arts = bands8.artifact_offsets(places0, boxes0)
-    boxes_f, log = bands8.compact(fds, boxes0, cols, rows, md_x, md_y, arts)
+    roles = {it['id']: it['role'] for it in items}
+    boxes_f, log = bands8.compact(
+        fds, boxes0, cols, rows, md_x, md_y, arts,
+        labels_ok=lambda nb: bands8._labels_ok(diagram, items, fds, nb,
+                                               places0, boxes0),
+        roles=roles, lane_gap=bands8.LANE_GAP)
 
     if probe_only:
         probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,

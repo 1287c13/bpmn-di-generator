@@ -39,8 +39,10 @@ from .arrows4 import VISUAL_INDENT
 
 EPS = 1e-6
 EPS_SEG = 1e-3                  # отрезок короче — нулевой (вырожденный)
-SPACE = 20.0                    # минимальное расстояние между объектами
-                                # (элементы, линии, артефакты) после сжатия
+SPACE = 32.0                    # минимальное расстояние между объектами
+                                # (элементы, линии, артефакты) после сжатия —
+                                # ширина коридора: зазор после сдвига md + SPACE,
+                                # клиренс линий до чужих боксов и артефактов
 MAX_ROUNDS = 25                 # предохранитель внешнего цикла
 
 
@@ -297,29 +299,72 @@ def _shift(boxes, ids, axis, delta):
     return out
 
 
-def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE):
+def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
+               labels_ok=None):
     """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
 
-    Сначала проверяется сам предел; если он ломает геометрию — деление
-    пополам. Возвращает (delta, причина отказа у границы | None).
+    valid — геометрия корректна (valid) И подписи размещаются (labels_ok,
+    если задан): сжатие не создаёт геометрию, в которой подписи шага 7 не
+    находят места. Сначала проверяется сам предел; если он ломает
+    геометрию — деление пополам. Возвращает (delta, причина отказа | None).
     """
+    def ok(nb):
+        why = valid(fds, nb, derive(fds, nb), art_rects(arts, nb), space)
+        if why is not None:
+            return why
+        if labels_ok is not None and not labels_ok(nb):
+            return 'labels'
+        return None
+
     nb = _shift(boxes, ids, axis, -lim)
-    if valid(fds, nb, derive(fds, nb), art_rects(arts, nb), space) is None:
+    if ok(nb) is None:
         return lim, None
     lo, hi = 0.0, lim
     for _ in range(60):
         mid = (lo + hi) / 2.0
         nb = _shift(boxes, ids, axis, -mid)
-        if valid(fds, nb, derive(fds, nb), art_rects(arts, nb),
-                 space) is None:
+        if ok(nb) is None:
             lo = mid
         else:
             hi = mid
     nb = _shift(boxes, ids, axis, -(lo + 1e-4))
-    return lo, valid(fds, nb, derive(fds, nb), art_rects(arts, nb), space)
+    return lo, ok(nb)
 
 
 # --- 8c. Проходы и внешний цикл -----------------------------------------------
+
+LANE_GAP = 40.0                 # мин. зазор между содержимым соседних дорожек
+                                # (2·POOL_PAD): линия-разделитель дорожек идёт
+                                # по середине зазора и не пересекает элементы
+
+
+def _lane_limit(boxes, ids, arts, roles, lane_gap):
+    """Предел подъёма полосы по дорожкам: не заходить в дорожки выше.
+
+    Полоса (все элементы одной строки слота — одной роли) поднимается не
+    выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
+    роли (боксы и габариты их артефактов). None — дорожек выше нет.
+    """
+    role = roles[ids[0]]
+    rects = art_rects(arts, boxes)
+    top = min(boxes[i][1] for i in ids)
+    for host, r in rects:
+        if host in ids:
+            top = min(top, r[1])
+    bottom = None
+    for eid, rl in roles.items():
+        if rl >= role:
+            continue
+        b = boxes[eid]
+        val = b[1] + b[3]
+        for host, r in rects:
+            if host == eid:
+                val = max(val, r[1] + r[3])
+        bottom = val if bottom is None else max(bottom, val)
+    if bottom is None:
+        return None
+    return top - bottom - lane_gap
+
 
 def _bands_gap(boxes, prev_ids, ids, axis):
     """Минимальный зазор между соседними полосами (prev → cur) по оси.
@@ -348,20 +393,26 @@ def _bands_gap(boxes, prev_ids, ids, axis):
 def _align(boxes, cols, rows, md_x, md_y, space, log):
     """Выравнивание зазоров после сжатия: «примерзшие» — раздвинуть.
 
-    Полоса, которую нельзя двигать (зазор до соседней полосы уже меньше
+    Полоса, которую нельзя двигать (зазор до полосы выше уже меньше
     md + SPACE), «примерзает» с промежуточным зазором: полоса выше ушла,
     зазор вырос с md до md + 18, а полоса не может ни подойти (зазор
     станет меньше md + SPACE), ни отойти (сдвиги только к началу). Зазор
-    между соседними полосами — либо исходный md, либо md + SPACE:
-    промежуточный раздвигается до md + SPACE — полоса (и все следующие)
-    сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
+    между полосами — либо исходный md, либо md + SPACE: промежуточный
+    (md < gap < md + SPACE) раздвигается до md + SPACE — полоса (и все
+    следующие) сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
+    Сравнение — со всеми предыдущими полосами (не только с соседней по
+    индексу: полоса выше может не иметь элементов в этой части схемы).
     """
     for axis, maps, md in ((0, cols, md_x), (1, rows, md_y)):
         keys = sorted(maps)
         for i in range(1, len(keys)):
-            gap = _bands_gap(boxes, maps[keys[i - 1]], maps[keys[i]], axis)
-            if gap is None or gap <= md + EPS:
-                continue                     # исходный зазор — не трогаем
+            gap = None
+            for j in range(i):               # зазоры до всех предыдущих полос
+                g = _bands_gap(boxes, maps[keys[j]], maps[keys[i]], axis)
+                if g is not None and g > md + EPS:
+                    gap = g if gap is None else min(gap, g)
+            if gap is None:
+                continue                     # исходных зазоров (≤ md) нет
             target = md + space
             if gap >= target - EPS:
                 continue                     # уже не меньше md + SPACE
@@ -377,7 +428,7 @@ def _align(boxes, cols, rows, md_x, md_y, space, log):
 
 
 def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
-            max_rounds=MAX_ROUNDS):
+            max_rounds=MAX_ROUNDS, labels_ok=None, roles=None, lane_gap=0.0):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -392,6 +443,15 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
     расстояния схемы (bands8.min_gap по входной раскладке); arts — габариты
     артефактов относительно своих элементов (bands8.artifact_offsets);
     space — константа SPACE (запас пространства между объектами).
+
+    labels_ok — проверка «подписи размещаются» (шаг 7): сдвиг полосы,
+    после которого подпись не находит места, недопустим — сжатие не
+    создаёт тесную геометрию (см. _max_valid).
+
+    roles — {id: роль} (дорожка элемента), lane_gap — мин. зазор между
+    содержимым соседних дорожек: вертикальный проход не поднимает полосу
+    выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
+    роли (_lane_limit) — дорожки остаются разделимыми.
 
     Возвращает (boxes, log): log — [{'axis' ('h'|'v'), 'band', 'ids',
     'delta', 'why', 'boxes'}] — 'boxes' после сдвига (для анимации);
@@ -410,7 +470,8 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
                 lim = shift_limit(boxes, ids, 0, md_x, space)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space)
+                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space,
+                                    labels_ok)
                 if d <= EPS:
                     continue
                 boxes = _shift(boxes, ids, 0, -d)
@@ -424,9 +485,14 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
             for k in sorted(rows):
                 ids = rows[k]
                 lim = shift_limit(boxes, ids, 1, md_y, space)
+                if roles is not None:
+                    lane_lim = _lane_limit(boxes, ids, arts, roles, lane_gap)
+                    if lane_lim is not None:
+                        lim = min(lim, lane_lim)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space)
+                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space,
+                                    labels_ok)
                 if d <= EPS:
                     continue
                 boxes = _shift(boxes, ids, 1, -d)
@@ -614,3 +680,23 @@ def geometry(diagram, items, fds, boxes, places0, boxes0, cols=None, rows=None,
         return {'boxes': bt, 'flows': flows, 'msg_flows': msg,
                 'assoc': assoc, 'places': places, 'labels': labels}
     raise ValueError('labels: no stabilization in %d passes' % max_passes)
+
+
+def _labels_ok(diagram, items, fds, boxes, places0, boxes0):
+    """Подписи шага 8 размещаются на этой геометрии (без раздвижения).
+
+    Проверка для сжатия (compact, labels_ok): сдвиг полосы, после которого
+    подпись не находит кандидата, недопустим — сжатие не создаёт тесную
+    геометрию.
+    """
+    try:
+        bt = {k: tuple(v) for k, v in boxes.items()}
+        flows = derive(fds, boxes)
+        places = move_artifacts(places0, boxes0, boxes)
+        msg = msg6.route_message_flows(diagram, bt)
+        assoc = msg6.association_lines(diagram, bt, places)
+        geo = label_geo(bt, flows, msg, assoc, places)
+        place_labels(diagram, items, geo)
+        return True
+    except LabelNoPlace:
+        return False

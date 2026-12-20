@@ -51,22 +51,30 @@ VISUAL_INDENT = 12.5    # v прототипа (поле ячейки); подп
 # --- шаг 6: потоки сообщений и ассоциации ----------------------------------
 L = LINE_BAND           # полоса резерва линий — базовая единица шага
 PORT = 2 * L            # 16 — отступ порта (створа) от края бокса
-BAND = L                # 8 — отступ оси коридора от стороны бокса
+BAND = 2 * L            # 16 — отступ оси коридора от стороны бокса: коридор
+                        # для прохода стрелок шире полосы резерва (L), иначе
+                        # линия идёт вплотную к задаче рядом с каналом
 CONFLICT_SHIFT = 2 * L  # 16 — шаг сдвига уровня коридора при наложении
 VERT_SHIFT = 2 * L      # 16 — шаг развода вертикалей при наложении
 CONFLICT_TRIES = 16     # максимум шагов сдвига коридора
 
 # --- шаг 7: подписи --------------------------------------------------------
-LABEL_FONT = 12.0       # кегль подписи, ед. сетки (DI-подписи ≈ 14)
-CHAR_W = 0.56 * LABEL_FONT   # ширина символа — 6.72
-LINE_H = 1.16 * LABEL_FONT   # высота строки — 13.92
-LABEL_MAX_W = 150.0     # макс. ширина плашки подписи (22 символа)
+LABEL_FONT = 12.0       # кегль подписи, ед. сетки (bpmn.io рисует Arial 11px —
+                        # метрика ниже снята с рендера: шаг строки 13.2,
+                        # ширина символа ~6.0, перенос по ширине 90 = 15 символов)
+CHAR_W = 0.50 * LABEL_FONT   # ширина символа — 6.0
+LINE_H = 1.10 * LABEL_FONT   # высота строки — 13.2
+LABEL_MAX_W = 90.0      # макс. ширина плашки подписи (15 символов — как в
+                        # bpmn.io: перенос по словам на этой ширине совпадает
+                        # с рендером)
 OFFSET = 10.0           # отступ подписи от точки выхода/маркера/элемента
 FLOW_LABEL_GAP = 2.0    # подпись ветки у изгиба стрелки — вплотную к waypoint
 MAX_PASSES = 100        # предохранитель цикла стабилизации шага 7
 
 # --- шаг 8: полосные сжатия ------------------------------------------------
-SPACE = 20.0            # запас пространства, остающийся между объектами
+SPACE = 32.0            # запас пространства, остающийся между объектами
+                        # (ширина коридора: зазор после сдвига md + SPACE,
+                        # клиренс линий до чужих боксов и артефактов)
 EPS_SEG = 1e-3          # отрезок короче — нулевой (вырожденный)
 MAX_ROUNDS = 25         # предохранитель внешнего цикла
 
@@ -2079,28 +2087,37 @@ def _shift_boxes(boxes, ids, axis, delta):
     return out
 
 
-def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE):
+def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
+               labels_ok=None):
     """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
 
-    Сначала проверяется сам предел; если он ломает геометрию — деление
-    пополам. Возвращает (delta, причина отказа у границы | None).
+    valid — геометрия корректна (valid_geo) И подписи размещаются
+    (labels_ok, если задан): сжатие не создаёт геометрию, в которой подписи
+    шага 7 не находят места. Сначала проверяется сам предел; если он ломает
+    геометрию — деление пополам. Возвращает (delta, причина отказа | None).
     """
+    def ok(nb):
+        why = valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
+                        space)
+        if why is not None:
+            return why
+        if labels_ok is not None and not labels_ok(nb):
+            return 'labels'
+        return None
+
     nb = _shift_boxes(boxes, ids, axis, -lim)
-    if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                 space) is None:
+    if ok(nb) is None:
         return lim, None
     lo, hi = 0.0, lim
     for _ in range(60):
         mid = (lo + hi) / 2.0
         nb = _shift_boxes(boxes, ids, axis, -mid)
-        if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                     space) is None:
+        if ok(nb) is None:
             lo = mid
         else:
             hi = mid
     nb = _shift_boxes(boxes, ids, axis, -(lo + 1e-4))
-    return lo, valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                         space)
+    return lo, ok(nb)
 
 
 def _lane_limit(boxes, ids, arts, roles, lane_gap):
@@ -2134,7 +2151,8 @@ def _lane_limit(boxes, ids, arts, roles, lane_gap):
 
 
 def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
-            max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0):
+            max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0,
+            labels_ok=None):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -2153,6 +2171,10 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
     выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
     роли (_lane_limit) — дорожки остаются разделимыми.
 
+    labels_ok — проверка «подписи размещаются» (шаг 7): сдвиг полосы,
+    после которого подпись не находит места, недопустим — сжатие не
+    создаёт тесную геометрию (см. _max_valid).
+
     Возвращает (boxes, log): log — [{'axis' ('h'|'v'), 'band', 'ids',
     'delta', 'why', 'boxes'}] — 'boxes' после сдвига (для анимации).
     """
@@ -2169,7 +2191,8 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
                 lim = shift_limit(boxes, ids, 0, md_x, space)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space)
+                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space,
+                                    labels_ok)
                 if d <= EPS:
                     continue
                 boxes = _shift_boxes(boxes, ids, 0, -d)
@@ -2189,7 +2212,8 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
                         lim = min(lim, lane_lim)
                 if lim <= EPS:
                     continue
-                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space)
+                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space,
+                                    labels_ok)
                 if d <= EPS:
                     continue
                 boxes = _shift_boxes(boxes, ids, 1, -d)
@@ -2230,21 +2254,27 @@ def _bands_gap(boxes, prev_ids, ids, axis):
 def align_gaps(boxes, cols, rows, md_x, md_y, space=SPACE):
     """Выравнивание зазоров после сжатия (шаг 8): «примерзшие» — раздвинуть.
 
-    Полоса, которую нельзя двигать (зазор до соседней полосы уже меньше
+    Полоса, которую нельзя двигать (зазор до полосы выше уже меньше
     md + SPACE), «примерзает» с промежуточным зазором: например, полоса
     выше ушла, зазор вырос с md до md + 18, а полоса не может ни подойти
     (зазор станет меньше md + SPACE), ни отойти (сдвиги только к началу).
-    Зазор между соседними полосами — либо исходный md, либо md + SPACE:
-    промежуточный раздвигается до md + SPACE — полоса (и все следующие)
-    сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
+    Зазор между полосами — либо исходный md, либо md + SPACE: промежуточный
+    (md < gap < md + SPACE) раздвигается до md + SPACE — полоса (и все
+    следующие) сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
+    Сравнение — со всеми предыдущими полосами (не только с соседней по
+    индексу: полоса выше может не иметь элементов в этой части схемы).
     """
     boxes = {k: list(v) for k, v in boxes.items()}
     for axis, maps, md in ((0, cols, md_x), (1, rows, md_y)):
         keys = sorted(maps)
         for i in range(1, len(keys)):
-            gap = _bands_gap(boxes, maps[keys[i - 1]], maps[keys[i]], axis)
-            if gap is None or gap <= md + EPS:
-                continue                     # исходный зазор — не трогаем
+            gap = None
+            for j in range(i):               # зазоры до всех предыдущих полос
+                g = _bands_gap(boxes, maps[keys[j]], maps[keys[i]], axis)
+                if g is not None and g > md + EPS:
+                    gap = g if gap is None else min(gap, g)
+            if gap is None:
+                continue                     # исходных зазоров (≤ md) нет
             target = md + space
             if gap >= target - EPS:
                 continue                     # уже не меньше md + SPACE
@@ -2396,6 +2426,26 @@ def _grow_label_band(lab, geo, boxes, cols, rows, granted):
     return None
 
 
+def _labels_placeable(diagram, items, fds, boxes, places0, boxes0):
+    """Подписи шага 8 размещаются на этой геометрии (без раздвижения).
+
+    Проверка для сжатия (compact, labels_ok): сдвиг полосы, после которого
+    подпись шага 7 не находит валидного кандидата, недопустим — сжатие не
+    создаёт тесную геометрию.
+    """
+    try:
+        bt = {k: tuple(v) for k, v in boxes.items()}
+        flows = derive_geo(fds, boxes)
+        places = move_artifacts(places0, boxes0, boxes)
+        msg = route_message_flows(diagram, bt)
+        assoc = association_lines(diagram, bt, places)
+        geo = label_geo(bt, flows, msg, assoc, places)
+        place_labels_geo(diagram, items, geo)
+        return True
+    except LabelNoPlace:
+        return False
+
+
 def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
                  cols=None, rows=None, max_passes=MAX_PASSES):
     """Полная геометрия раскладки по чистым координатам (для DI-слоя):
@@ -2505,8 +2555,11 @@ def layout_structure(diagram, sp_id=None):
     places0 = geometry(state_f, diagram, grid, items)['places']
     arts = artifact_offsets(places0, boxes0)
     roles_of = {it['id']: it['role'] for it in items}
-    boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts,
-                             roles=roles_of, lane_gap=LANE_GAP)
+    boxes_f, _log8 = compact(
+        fds, boxes0, cols, rows, md_x, md_y, arts,
+        roles=roles_of, lane_gap=LANE_GAP,
+        labels_ok=lambda nb: _labels_placeable(diagram, items, fds, nb,
+                                               places0, boxes0))
     boxes_f = align_gaps(boxes_f, cols, rows, md_x, md_y)   # примерзшие зазоры
     # подписи шага 8 — с раздвижением: подпись не помещается — полоса
     # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
