@@ -2,9 +2,9 @@
 <bpmn:definitions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" targetNamespace="http://bpmn.io/schema/bpmn" exporter="bpmn-js (https://demo.bpmn.io)" exporterVersion="18.9.0">
   <bpmn:collaboration id="Collaboration_0bqf8di">
     <bpmn:participant id="Participant_13dcy02" name="Some process" processRef="Process_1" />
-    <bpmn:messageFlow id="MessageFlow_1" name="Запрос" sourceRef="Activity_0l7rr36" targetRef="Activity_0713eoy" />
-    <bpmn:messageFlow id="MessageFlow_2" name="Данные" sourceRef="Activity_03wwucl" targetRef="Activity_1kvqvsf" />
-    <bpmn:messageFlow id="MessageFlow_3" name="Ответ" sourceRef="Activity_0ta7rb1" targetRef="Activity_1ncukmy" />
+    <bpmn:messageFlow id="MessageFlow_1" name="Далеко-далеко за словесными горами в стране гласных и согласных живут рыбные тексты. Вдали от всех живут они" sourceRef="Activity_0l7rr36" targetRef="Activity_0713eoy" />
+    <bpmn:messageFlow id="MessageFlow_2" name="рыбные" sourceRef="Activity_03wwucl" targetRef="Activity_1kvqvsf" />
+    <bpmn:messageFlow id="MessageFlow_3" name="тексты" sourceRef="Activity_0ta7rb1" targetRef="Activity_1ncukmy" />
   </bpmn:collaboration>
   <bpmn:process id="Process_1" isExecutable="false">
     <bpmn:laneSet id="LaneSet_1o51x03">
@@ -123,7 +123,7 @@
     <bpmn:sequenceFlow id="Flow_00nx5ye" sourceRef="Activity_0ta7rb1" targetRef="Gateway_1hoyble" />
     <bpmn:sequenceFlow id="Flow_1fdiq3k" name="-" sourceRef="Gateway_03wbbyh" targetRef="Activity_1kvqvsf" />
     <bpmn:sequenceFlow id="Flow_11aj20p" sourceRef="Activity_1kvqvsf" targetRef="Activity_1ncukmy" />
-    <bpmn:sequenceFlow id="Flow_02y8rrt" name="Отказ в согласовании документов заказчика" sourceRef="Gateway_03ccdtu" targetRef="Gateway_104k39n" />
+    <bpmn:sequenceFlow id="Flow_02y8rrt" name="Маленький ручеек Даль журчит по всей стране" sourceRef="Gateway_03ccdtu" targetRef="Gateway_104k39n" />
     <bpmn:sequenceFlow id="Flow_0cu5ac5" name="-" sourceRef="Gateway_104k39n" targetRef="Activity_0713eoy" />
     <bpmn:sequenceFlow id="Flow_03otscp" sourceRef="Activity_0713eoy" targetRef="Gateway_1nvyevj" />
     <bpmn:sequenceFlow id="Flow_17t5ipl" name="+" sourceRef="Gateway_0nhx96n" targetRef="Activity_1y3b5gx" />
@@ -221,15 +221,15 @@
       <bpmn:outgoing>Flow_0qumnfw</bpmn:outgoing>
     </bpmn:task>
     <bpmn:textAnnotation id="TextAnnotation_1">
-      <bpmn:text>Регламент согласования: длинная подпись артефакта к задаче Task_10 — проверяет расчёт размера</bpmn:text>
+      <bpmn:text>Далеко-далеко за словесными горами в стране гласных и согласных живут рыбные тексты. Вдали от всех</bpmn:text>
     </bpmn:textAnnotation>
     <bpmn:textAnnotation id="TextAnnotation_2">
-      <bpmn:text>Справочник номенклатуры — подпись артефакта к задаче Task_8.1</bpmn:text>
+      <bpmn:text>Вдали от всех живут они в буквенных домах на берегу Семантика</bpmn:text>
     </bpmn:textAnnotation>
     <bpmn:association id="Association_1" sourceRef="Activity_0713eoy" targetRef="TextAnnotation_1" />
     <bpmn:association id="Association_2" sourceRef="Activity_1ncukmy" targetRef="TextAnnotation_2" />
     <bpmn:dataObject id="DataObject_1" />
-    <bpmn:dataObjectReference id="DataObjectReference_1" name="Договор" dataObjectRef="DataObject_1" />
+    <bpmn:dataObjectReference id="DataObjectReference_1" name="Буквоград" dataObjectRef="DataObject_1" />
     <bpmn:association id="Association_3" sourceRef="Activity_03wwucl" targetRef="DataObjectReference_1" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_1">
@@ -512,7 +512,7 @@
         <di:waypoint x="400" y="235" />
         <di:waypoint x="400" y="685" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="413" y="630" width="267" height="28" />
+          <dc:Bounds x="413" y="630" width="141" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_0cu5ac5_di" bpmnElement="Flow_0cu5ac5">
@@ -660,14 +660,14 @@
         <di:waypoint x="520" y="750" />
         <di:waypoint x="520" y="910" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="528" y="820" width="44" height="14" />
+          <dc:Bounds x="528" y="820" width="726" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="MessageFlow_2_di" bpmnElement="MessageFlow_2">
         <di:waypoint x="760" y="750" />
         <di:waypoint x="760" y="1010" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="768" y="870" width="48" height="14" />
+          <dc:Bounds x="768" y="870" width="40" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="MessageFlow_3_di" bpmnElement="MessageFlow_3">

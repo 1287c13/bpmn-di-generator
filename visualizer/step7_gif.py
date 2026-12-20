@@ -151,24 +151,43 @@ def svg_frame(geom, plan, items, labels, cross=None):
 
 
 def build_frames(llog):
-    """Кадры анимации: [(pre, labels, cross)].
+    """Кадры анимации: [(g, labels, cross)].
 
-    pre — True: геометрия до первого роста (раскладка шага 6), False:
-    итоговая (после пересчёта сетки); labels — подписи, видимые в кадре;
-    cross — ячейка (столбец, строка) анализируемой подписи или None.
-    Первый кадр — без подписей; затем подписи появляются по одной: сначала
-    размещения до первого роста, затем — итоговый проход (после роста)
-    начиная с подписи, вызвавшей рост; последний кадр — чистый финал.
+    g — номер геометрии: 0 — раскладка шага 6 (до ростов), p — геометрия
+    после p ростов (проход p идёт на сетке после p ростов); labels —
+    подписи, видимые в кадре; cross — ячейка (столбец, строка)
+    анализируемой подписи или None. Первый кадр — без подписей; подписи
+    появляются по одной; после роста геометрия меняется (кадры следующего
+    прохода — на новой сетке); последний кадр — чистый финал.
     """
-    pre = llog['passes'][0]['placed']
-    final = llog['passes'][-1]['placed']
-    frames = [(True, [], None)]
-    for k, rec in enumerate(pre):
-        frames.append((True, pre[:k + 1], rec['cell']))
-    for k in range(len(pre), len(final)):
-        frames.append((False, final[:k + 1], final[k]['cell']))
-    frames.append((False, final, None))
+    passes = llog['passes']
+    frames = [(0, [], None)]
+    shown = 0
+    for p, cur in enumerate(passes):
+        placed = cur['placed']
+        for k in range(shown, len(placed)):
+            frames.append((p, placed[:k + 1], placed[k]['cell']))
+        shown = len(placed)
+    frames.append((len(passes) - 1, passes[-1]['placed'], None))
     return frames
+
+
+def pass_states(state_c, state_f, llog):
+    """Состояния сетки по проходам: [до ростов, после 1-го, ..., итоговое]."""
+    states = [state_c]
+    for cur in llog['passes'][:-1]:
+        g = cur['grow']
+        st = dict(states[-1])
+        wl = list(st['widths'])
+        hl = list(st['heights'])
+        ci, ri = g['cell']
+        wl[ci] = g['to'][0]
+        hl[ri] = g['to'][1]
+        st['widths'] = wl
+        st['heights'] = hl
+        states.append(st)
+    states[-1] = state_f
+    return states
 
 
 PAGE = ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
@@ -260,13 +279,14 @@ def main(probe_only=False):
     if probe_only:
         probe(labels, llog, state_c, state_f)
         return
-    geom_c = geom_of(state_c, diagram, grid, items)
-    geom_f = geom_of(state_f, diagram, grid, items)
+    states = pass_states(state_c, state_f, llog)
+    geoms = [geom_of(st, diagram, grid, items) for st in states]
+    geom_f = geoms[-1]
     total_w, total_h = sum(state_f['widths']), sum(state_f['heights'])
     plan = make_plan(total_w, total_h, grid.n_branches)
     frames = build_frames(llog)
-    svgs = [svg_frame(geom_c if pre else geom_f, plan, items, labs, cross)
-            for pre, labs, cross in frames]
+    svgs = [svg_frame(geoms[g], plan, items, labs, cross)
+            for g, labs, cross in frames]
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     imgs = prepare_frames(paths, crop=False)
