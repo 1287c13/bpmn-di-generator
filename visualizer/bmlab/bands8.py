@@ -417,7 +417,7 @@ def place_labels(diagram, items, geo):
     for lab in labels7.collect_labels(diagram, items, geo):
         chosen = None
         for name, rect in labels7.candidates(lab, geo):
-            ok, _why = labels7._valid(rect, geo, placed)
+            ok, _why = labels7._valid(rect, geo, placed, bounded=False)
             if ok:
                 chosen = (name, rect)
                 break

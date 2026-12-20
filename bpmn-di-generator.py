@@ -62,6 +62,10 @@ SPACE = 20.0            # запас пространства, остающий�
 EPS_SEG = 1e-3          # отрезок короче — нулевой (вырожденный)
 MAX_ROUNDS = 25         # предохранитель внешнего цикла
 
+# --- подпроцесс: рекурсивная раскладка (шаг 3) -----------------------------
+SUBPROCESS_PAD = 20.0                    # поле рамки: слева, справа, снизу
+SUBPROCESS_HEADER = 2 * OFFSET + LINE_H  # полоса имени сверху (33.92)
+
 # --- прочее -----------------------------------------------------------------
 EPS = 1e-6              # порог сравнения координат
 MIN_SIZE = CORRIDOR_MIN  # g — пустой коридор (шаг 5)
@@ -360,13 +364,21 @@ def element_size(diagram, eid):
     (рядом с элементом, первая свободная сторона), а стрелки шага 4
     цепляются к серединам сторон формы — габарит равен форме.
 
-    TODO (1): считать размер по правилам текста (шрифт, переносы, отступы);
-        подписи артефактов, событий и шлюзов входят в расчёт, подписи
-        стрелок — нет.
-    TODO (2): размер подпроцесса — рекурсивно: прогнать все проходы
-        алгоритма для его собственной структуры; пока у подпроцесса
-        размер-заглушка из DI.
+    Подпроцесс: оценка размера рекурсивно вызывает раскладку его структуры
+    (layout_structure — та же функция, из которой сюда и пришли): размер
+    подпроцесса — габарит содержимого его раскладки плюс рамка
+    (subprocess_size); сама раскладка возвращается в 'layout' и потом
+    встаёт внутренностями в бокс подпроцесса (build_di_layer).
+
+    TODO: считать размер обычного элемента по правилам текста (шрифт,
+        переносы, отступы); подписи артефактов, событий и шлюзов входят в
+        расчёт, подписи стрелок — нет.
     """
+    if diagram.nodes[eid]['tag'] == 'subProcess':
+        child = layout_structure(diagram, eid)       # рекурсия: стек вызовов
+        size = subprocess_size(child['geom'])
+        size['layout'] = child
+        return size
     b = diagram.di_shapes[eid]
     return {
         'w': b['w'], 'h': b['h'],
@@ -508,12 +520,18 @@ def build_network(diagram, sp_id=None):
     """Сеть структуры: элементы с позициями (ветка/шаг/роль/размер) и сетка.
 
     Координаты и размеры ячеек пока базовые — сетка получает размеры по
-    мере размещения элементов (place).
+    мере размещения элементов (place). sp_id=None — процесс, иначе —
+    структура подпроцесса (у неё одна роль: внутренности подпроцесса — вне
+    дорожек laneSet). Размер подпроцесса считает element_size — рекурсивным
+    вызовом раскладки его структуры; она же кладётся в item['layout'].
     """
     elems = structure_elements(diagram, sp_id)
     branch = assign_branches(diagram, elems)
     step = assign_steps(diagram, elems)
-    roles = assign_roles(diagram, elems, branch)
+    if sp_id is None:
+        roles = assign_roles(diagram, elems, branch)
+    else:                       # внутренности подпроцесса — одна дорожка
+        roles = {eid: 1 for eid in elems}
     artifacts = element_artifacts(diagram, elems)
     items = []
     for xml_idx, eid in enumerate(elems):
@@ -538,10 +556,14 @@ def build_network(diagram, sp_id=None):
             'ring': ring,                       # толщина кольца артефактов
             'artifacts': arts,
             'xml_idx': xml_idx,
+            'layout': size.get('layout'),       # раскладка структуры подпроцесса
         })
     n_branches = max(it['branch'] for it in items)
     n_steps = max(it['step'] for it in items)
-    n_roles = len(diagram.lanes) or max(it['role'] for it in items)
+    if sp_id is None:
+        n_roles = len(diagram.lanes) or max(it['role'] for it in items)
+    else:                       # структура подпроцесса — одна роль
+        n_roles = 1
     return Grid(n_steps, n_branches, n_roles), items
 
 
@@ -1650,10 +1672,16 @@ def _cell_of(state, x, y):
     return ci, ri
 
 
-def _valid(rect, geo, placed):
-    """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи; в сетке."""
+def _valid(rect, geo, placed, bounded=True):
+    """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи.
+
+    bounded — проверять «в пределах сетки» (шаг 7: сетка есть); на шаге 8
+    сетки уже нет — плашка может выходить за габарит содержимого (он сам
+    потом учитывает подписи: content_bbox).
+    """
     x, y, w, h = rect
-    if x < -EPS or y < -EPS or x + w > geo['W'] + EPS or y + h > geo['H'] + EPS:
+    if bounded and (x < -EPS or y < -EPS or x + w > geo['W'] + EPS
+                    or y + h > geo['H'] + EPS):
         return False, 'outside'
     for name, p, q in geo['segs']:
         if _seg_hits_rect(p, q, rect):
@@ -2114,7 +2142,7 @@ def place_labels_geo(diagram, items, geo):
     for lab in collect_labels(diagram, items, geo):
         chosen = None
         for name, rect in candidates(lab, geo):
-            ok, _why = _valid(rect, geo, placed)
+            ok, _why = _valid(rect, geo, placed, bounded=False)
             if ok:
                 chosen = (name, rect)
                 break
@@ -2150,14 +2178,59 @@ def geometry_geo(diagram, items, fds, boxes, places0, boxes0):
 # Конвейер раскладки: шаги 1–8 → геометрия финала
 # ============================================================================
 
-def layout_geometry(diagram):
-    """Полная раскладка схемы (шаги 1–8): возвращает (geom, items).
+def content_bbox(geom):
+    """Габарит содержимого раскладки (x0, y0, x1, y1): боксы, артефакты,
+    подписи."""
+    xs0, ys0, xs1, ys1 = 1e18, 1e18, -1e18, -1e18
+    for b in geom['boxes'].values():
+        xs0, ys0 = min(xs0, b[0]), min(ys0, b[1])
+        xs1, ys1 = max(xs1, b[0] + b[2]), max(ys1, b[1] + b[3])
+    for pls in geom['places'].values():
+        for pl in pls:
+            art = pl['art']
+            xs0, ys0 = min(xs0, pl['x']), min(ys0, pl['y'])
+            xs1 = max(xs1, pl['x'] + art['w'])
+            ys1 = max(ys1, pl['y'] + art['h'])
+    for lab in geom['labels']:
+        r = lab['rect']
+        xs0, ys0 = min(xs0, r[0]), min(ys0, r[1])
+        xs1, ys1 = max(xs1, r[0] + r[2]), max(ys1, r[1] + r[3])
+    return xs0, ys0, xs1, ys1
 
-    geom — {'boxes', 'flows', 'msg_flows', 'assoc', 'places', 'labels'}:
-    боксы элементов, линии тока, потоки сообщений, ассоциации, артефакты
-    (в кольцах ячеек) и подписи (плашки) финальной раскладки.
+
+def subprocess_size(geom):
+    """Размер подпроцесса — рекурсивно по раскладке его структуры.
+
+    Габарит содержимого внутренней раскладки плюс рамка: поле
+    SUBPROCESS_PAD слева, справа и снизу и полоса имени SUBPROCESS_HEADER
+    сверху (имя подпроцесса рисуется внутри фигуры, у верхнего края).
     """
-    grid, items = build_network(diagram)
+    x0, y0, x1, y1 = content_bbox(geom)
+    w = (x1 - x0) + 2 * SUBPROCESS_PAD
+    h = (y1 - y0) + SUBPROCESS_HEADER + SUBPROCESS_PAD
+    return {'w': w, 'h': h,
+            'shape': {'dx': 0.0, 'dy': 0.0, 'w': w, 'h': h},
+            'label': None}
+
+
+def layout_structure(diagram, sp_id=None):
+    """Полная раскладка структуры (процесс или подпроцесс): шаги 1–8.
+
+    Процесс раскладывается «как есть»; когда оценка размера (element_size)
+    встречает подпроцесс, она рекурсивно вызывает эту же функцию для его
+    структуры — стек вызовов растёт сам собой, и первыми раскладываются
+    самые вложенные подпроцессы. Размер подпроцесса — габарит внутренней
+    раскладки плюс рамка (subprocess_size); внутренности потом ставятся в
+    бокс подпроцесса с тем же отступом (build_di_layer).
+
+    Возвращает {'geom', 'items', 'parts'}:
+      * geom  — финальная геометрия структуры в локальных координатах
+        содержимого: {'boxes', 'flows', 'msg_flows', 'assoc', 'places',
+        'labels'};
+      * items — элементы структуры (шаг 3);
+      * parts — {id подпроцесса: раскладка его структуры} (рекурсивно).
+    """
+    grid, items = build_network(diagram, sp_id)
     widths, heights = list(grid.widths), list(grid.heights)
     for item in placement_order(items):            # шаг 3: элементы в сеть
         widths, heights = place(grid, item, widths, heights)
@@ -2176,12 +2249,13 @@ def layout_geometry(diagram):
     arts = artifact_offsets(places0, boxes0)
     boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts)
     geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0)
-    return geom, items
+    parts = {it['id']: it['layout'] for it in items if it.get('layout')}
+    return {'geom': geom, 'items': items, 'parts': parts}
 
 
-def _rect_dict(rect):
-    """Прямоугольник (x, y, w, h) → словарь DI-геометрии."""
-    return {'x': rect[0], 'y': rect[1], 'w': rect[2], 'h': rect[3]}
+def _rect_dict(rect, ox=0.0, oy=0.0):
+    """Прямоугольник (x, y, w, h) → словарь DI-геометрии (со смещением)."""
+    return {'x': rect[0] + ox, 'y': rect[1] + oy, 'w': rect[2], 'h': rect[3]}
 
 
 def pool_shapes(diagram, items, geom):
@@ -2209,20 +2283,7 @@ def pool_shapes(diagram, items, geom):
             art = pl['art']
             band[0] = min(band[0], pl['y'])
             band[1] = max(band[1], pl['y'] + art['h'])
-    xs0, ys0, xs1, ys1 = 1e18, 1e18, -1e18, -1e18
-    for b in geom['boxes'].values():
-        xs0, ys0 = min(xs0, b[0]), min(ys0, b[1])
-        xs1, ys1 = max(xs1, b[0] + b[2]), max(ys1, b[1] + b[3])
-    for pls in geom['places'].values():
-        for pl in pls:
-            art = pl['art']
-            xs0, ys0 = min(xs0, pl['x']), min(ys0, pl['y'])
-            xs1 = max(xs1, pl['x'] + art['w'])
-            ys1 = max(ys1, pl['y'] + art['h'])
-    for lab in geom['labels']:
-        r = lab['rect']
-        xs0, ys0 = min(xs0, r[0]), min(ys0, r[1])
-        xs1, ys1 = max(xs1, r[0] + r[2]), max(ys1, r[1] + r[3])
+    xs0, ys0, xs1, ys1 = content_bbox(geom)
     n = len(diagram.lanes)
     bands = []
     for k in range(1, n + 1):
@@ -2242,123 +2303,68 @@ def pool_shapes(diagram, items, geom):
     return out
 
 
-def _descendants(diagram, sp_id):
-    """Все элементы-потомки подпроцесса (включая вложенные подпроцессы)."""
-    out = set()
-    for nid, node in diagram.nodes.items():
-        p = node['parent']
-        while p is not None:
-            if p == sp_id:
-                out.add(nid)
-                break
-            p = diagram.nodes[p]['parent']
-    return out
+def _add_structure_di(layout, ox, oy, shapes, edges):
+    """DI-записи одной структуры (со смещением ox, oy) и её подпроцессов.
 
-
-def shift_subprocess_internals(diagram, geom, shapes, edges):
-    """Внутренности подпроцессов: жёсткий перенос вместе с подпроцессом.
-
-    Подпроцесс — один элемент раскладки (шаг 3; рекурсивная раскладка его
-    структуры — TODO 2), поэтому его внутренняя геометрия не
-    пересчитывается, а переносится целиком: дельта = сдвиг бокса
-    подпроцесса относительно исходного DI. Переносятся фигуры потомков
-    (с их подписями), артефакты привязанных к ним ассоциаций и рёбра
-    связей внутри подпроцесса (waypoints и подписи).
+    ox, oy — куда в координатах схемы встаёт левый верхний угол содержимого
+    структуры. Фигуры — боксы элементов, подписи событий и шлюзов,
+    артефакты (форма и подпись); рёбра — линии тока, потоки сообщений,
+    ассоциации и их подписи. Вложенные подпроцессы — рекурсивно:
+    содержимое их структуры ставится в бокс подпроцесса с отступом рамки
+    (SUBPROCESS_PAD слева, SUBPROCESS_HEADER сверху).
     """
-    boxes = geom['boxes']
-    for eid, node in diagram.nodes.items():
-        if node['tag'] != 'subProcess' or node['parent'] is not None:
-            continue
-        if eid not in boxes:
-            continue
-        old = diagram.di_shapes.get(eid)
-        if old is None:
-            continue
-        dx = boxes[eid][0] - old['x']
-        dy = boxes[eid][1] - old['y']
-        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
-            continue
-        inner = _descendants(diagram, eid)
-        arts = set()
-        for a in diagram.associations.values():
-            if a['source'] in inner and a['target'] in diagram.artifacts:
-                arts.add(a['target'])
-            elif a['target'] in inner and a['source'] in diagram.artifacts:
-                arts.add(a['source'])
-        for sid in inner | arts:
-            sh = diagram.di_shapes.get(sid)
-            if sh is None:
-                continue
-            shapes[sid] = {'x': sh['x'] + dx, 'y': sh['y'] + dy,
-                           'w': sh['w'], 'h': sh['h']}
-            if sh.get('label_w') is not None:
-                shapes[sid]['label'] = {
-                    'x': sh['label_x'] + dx, 'y': sh['label_y'] + dy,
-                    'w': sh['label_w'], 'h': sh['label_h']}
-
-        def _shift_edge(ref):
-            old_edge = diagram.di_edges.get(ref)
-            if old_edge is None:
-                return
-            data = {'waypoints': [(x + dx, y + dy)
-                                  for x, y in old_edge['waypoints']]}
-            old_lb = old_edge.get('label')
-            if old_lb:
-                data['label'] = {'x': old_lb['x'] + dx,
-                                 'y': old_lb['y'] + dy,
-                                 'w': old_lb['w'], 'h': old_lb['h']}
-            edges[ref] = data
-
-        moved = inner | arts
-        for fid, f in diagram.flows.items():
-            if fid not in edges and (f['source'] in moved
-                                     or f['target'] in moved):
-                _shift_edge(fid)
-        for aid, a in diagram.associations.items():
-            if a['source'] in moved or a['target'] in moved:
-                _shift_edge(aid)
-        for mid, mf in diagram.message_flows.items():
-            if mf['source'] in moved or mf['target'] in moved:
-                _shift_edge(mid)
-
-
-def build_di_layer(diagram, geom, items):
-    """DI-словарь по финальной геометрии: {'shapes': {...}, 'edges': {...}}.
-
-    shapes — фигуры: элементы (боксы), подписи событий и шлюзов, артефакты
-    (форма и подпись), пул и дорожки; edges — рёбра: линии тока, потоки
-    сообщений, ассоциации и их подписи.
-    """
-    shapes = {}
-    edges = {}
+    geom = layout['geom']
     for eid, b in geom['boxes'].items():
-        shapes[eid] = {'x': b[0], 'y': b[1], 'w': b[2], 'h': b[3]}
+        shapes[eid] = {'x': b[0] + ox, 'y': b[1] + oy, 'w': b[2], 'h': b[3]}
     for lab in geom['labels']:
         if lab['kind'] == 'element':
-            shapes[lab['id']]['label'] = _rect_dict(lab['rect'])
+            shapes[lab['id']]['label'] = _rect_dict(lab['rect'], ox, oy)
     for host, pls in geom['places'].items():
         for pl in pls:
             art = pl['art']
             sh = art['shape']
             shapes[art['id']] = {
-                'x': pl['x'] + sh['dx'], 'y': pl['y'] + sh['dy'],
+                'x': pl['x'] + ox + sh['dx'], 'y': pl['y'] + oy + sh['dy'],
                 'w': sh['w'], 'h': sh['h']}
             lb = art.get('label')
             if lb:
                 shapes[art['id']]['label'] = {
-                    'x': pl['x'] + lb['dx'], 'y': pl['y'] + lb['dy'],
+                    'x': pl['x'] + ox + lb['dx'],
+                    'y': pl['y'] + oy + lb['dy'],
                     'w': lb['w'], 'h': lb['h']}
-    shapes.update(pool_shapes(diagram, items, geom))
     for f in geom['flows']:
-        edges[f['id']] = {'waypoints': f['waypoints']}
+        edges[f['id']] = {'waypoints': [(x + ox, y + oy)
+                                        for x, y in f['waypoints']]}
     for f in geom['msg_flows']:
-        edges[f['id']] = {'waypoints': f['waypoints']}
+        edges[f['id']] = {'waypoints': [(x + ox, y + oy)
+                                        for x, y in f['waypoints']]}
     for a in geom['assoc']:
-        edges[a['id']] = {'waypoints': [a['p0'], a['p1']]}
+        edges[a['id']] = {'waypoints': [(a['p0'][0] + ox, a['p0'][1] + oy),
+                                        (a['p1'][0] + ox, a['p1'][1] + oy)]}
     for lab in geom['labels']:
         if lab['kind'] in ('flow', 'message', 'assoc'):
-            edges[lab['id']]['label'] = _rect_dict(lab['rect'])
-    shift_subprocess_internals(diagram, geom, shapes, edges)
+            edges[lab['id']]['label'] = _rect_dict(lab['rect'], ox, oy)
+    for eid, child in layout['parts'].items():
+        b = geom['boxes'][eid]
+        cx0, cy0, _cx1, _cy1 = content_bbox(child['geom'])
+        _add_structure_di(child,
+                          ox + b[0] + SUBPROCESS_PAD - cx0,
+                          oy + b[1] + SUBPROCESS_HEADER - cy0,
+                          shapes, edges)
+
+
+def build_di_layer(diagram, layout):
+    """DI-словарь по раскладке процесса: {'shapes': {...}, 'edges': {...}}.
+
+    shapes — фигуры: элементы (боксы), подписи событий и шлюзов, артефакты
+    (форма и подпись), пул и дорожки; edges — рёбра: линии тока, потоки
+    сообщений, ассоциации и их подписи. Подпроцессы — рекурсивно: их
+    содержимое встаёт в бокс подпроцесса (см. _add_structure_di).
+    """
+    shapes = {}
+    edges = {}
+    _add_structure_di(layout, 0.0, 0.0, shapes, edges)
+    shapes.update(pool_shapes(diagram, layout['items'], layout['geom']))
     return {'shapes': shapes, 'edges': edges}
 
 
@@ -2375,8 +2381,8 @@ class BpmnLayoutGenerator:
 
     def generate_di_layer(self, xml_text):
         diagram = Diagram(xml_text=xml_text)
-        geom, items = layout_geometry(diagram)
-        return build_di_layer(diagram, geom, items)
+        layout = layout_structure(diagram)
+        return build_di_layer(diagram, layout)
 
 
 # ============================================================================

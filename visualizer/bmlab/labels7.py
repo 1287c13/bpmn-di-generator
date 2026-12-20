@@ -303,10 +303,15 @@ def _cell_of(state, x, y):
     return ci, ri
 
 
-def _valid(rect, geo, placed):
-    """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи; в сетке."""
+def _valid(rect, geo, placed, bounded=True):
+    """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи.
+
+    bounded — проверять «в пределах сетки» (шаг 7: сетка есть); на шаге 8
+    сетки уже нет — плашка может выходить за габарит содержимого (W/H geo).
+    """
     x, y, w, h = rect
-    if x < -EPS or y < -EPS or x + w > geo['W'] + EPS or y + h > geo['H'] + EPS:
+    if bounded and (x < -EPS or y < -EPS or x + w > geo['W'] + EPS
+                    or y + h > geo['H'] + EPS):
         return False, 'outside'
     for name, p, q in geo['segs']:
         if _seg_hits_rect(p, q, rect):
