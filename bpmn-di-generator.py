@@ -61,7 +61,8 @@ LABEL_FONT = 12.0       # кегль подписи, ед. сетки (DI-под
 CHAR_W = 0.56 * LABEL_FONT   # ширина символа — 6.72
 LINE_H = 1.16 * LABEL_FONT   # высота строки — 13.92
 LABEL_MAX_W = 150.0     # макс. ширина плашки подписи (22 символа)
-OFFSET = 10.0           # отступ подписи от точки выхода/изгиба/маркера
+OFFSET = 10.0           # отступ подписи от точки выхода/маркера/элемента
+FLOW_LABEL_GAP = 2.0    # подпись ветки у изгиба стрелки — вплотную к waypoint
 MAX_PASSES = 100        # предохранитель цикла стабилизации шага 7
 
 # --- шаг 8: полосные сжатия ------------------------------------------------
@@ -379,10 +380,11 @@ def element_size(diagram, eid):
     (subprocess_size); сама раскладка возвращается в 'layout' и потом
     встаёт внутренностями в бокс подпроцесса (build_di_layer).
 
-    Задача (имя внутри фигуры): размер пересчитывается по тексту имени —
-    плашка plate_size (перенос по словам, LABEL_MAX_W) плюс поле TEXT_PAD с
-    каждой стороны; фигура не становится меньше формы из DI:
-    w = max(w_DI, w_текста + 2·TEXT_PAD), h = max(h_DI, h_текста + 2·TEXT_PAD).
+    Задача (имя внутри фигуры): ширина — стандартная, форма из DI, не
+    меняется никогда (стандартный размер bpmn.io); по тексту растёт только
+    высота: имя переносится по словам в ширину фигуры (минус поле TEXT_PAD
+    с каждой стороны), строки × LINE_H плюс поле; фигура не становится
+    меньше формы из DI: h = max(h_DI, строки·LINE_H + 2·TEXT_PAD).
     У событий и шлюзов имя — внешняя подпись (её ставит шаг 7), их размер —
     форма из DI; подписи стрелок в расчёт не входят.
     """
@@ -395,9 +397,8 @@ def element_size(diagram, eid):
     w, h = b['w'], b['h']
     node = diagram.nodes[eid]
     if node['tag'] in TEXT_INSIDE_TAGS and (node['name'] or '').strip():
-        tw, th, _lines = plate_size(node['name'].strip())
-        w = max(w, tw + 2 * TEXT_PAD)
-        h = max(h, th + 2 * TEXT_PAD)
+        lines = text_lines(node['name'].strip(), w - 2 * TEXT_PAD)
+        h = max(h, len(lines) * LINE_H + 2 * TEXT_PAD)
     return {
         'w': w, 'h': h,
         'shape': {'dx': 0.0, 'dy': 0.0, 'w': w, 'h': h},
@@ -1512,6 +1513,19 @@ def plate_size(text):
     return w, h, lines
 
 
+def text_lines(text, max_w):
+    """Строки текста, свёрнутые по ширине max_w (перенос по словам).
+
+    Слово не рвётся; cap — сколько символов влезает в max_w (CHAR_W).
+    Для имени задачи внутри фигуры: max_w = ширина фигуры − 2·TEXT_PAD.
+    """
+    words = text.split()
+    if not words:
+        return []
+    cap = max(1, int(max_w / CHAR_W))
+    return wrap_words(words, cap)
+
+
 def geometry(state, diagram, grid, items):
     """Вся геометрия раскладки шага 6 по текущей сетке (state).
 
@@ -1602,25 +1616,29 @@ def exit_candidates(p, q, w, h):
     Горизонтальный выход: подпись под линией у выхода (вправо/влево от
     точки); запасной — над линией. Вертикальный выход: подпись сбоку от
     линии над (вверх) или под (вниз) точкой выхода; запасной — с другой
-    стороны линии. Смещение — OFFSET.
+    стороны линии. От линии — OFFSET; вдоль линии — OFFSET, но не дальше
+    середины отрезка: у короткой стрелки подпись встаёт по центру и не
+    наезжает на блок-цель.
     """
     out = []
     if abs(p[1] - q[1]) < EPS:                      # горизонтальный выход
+        along = min(OFFSET, max(0.0, (abs(q[0] - p[0]) - w) / 2.0))
         if q[0] > p[0]:                             # вправо
-            out.append(('exit-r-dn', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
-            out.append(('exit-r-up', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
+            out.append(('exit-r-dn', (p[0] + along, p[1] + OFFSET, w, h)))
+            out.append(('exit-r-up', (p[0] + along, p[1] - OFFSET - h, w, h)))
         else:                                       # влево
-            out.append(('exit-l-dn', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
-            out.append(('exit-l-up', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+            out.append(('exit-l-dn', (p[0] - along - w, p[1] + OFFSET, w, h)))
+            out.append(('exit-l-up', (p[0] - along - w, p[1] - OFFSET - h,
                                       w, h)))
     else:                                           # вертикальный выход
+        along = min(OFFSET, max(0.0, (abs(q[1] - p[1]) - h) / 2.0))
         if q[1] < p[1]:                             # вверх
-            out.append(('exit-u-r', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
-            out.append(('exit-u-l', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+            out.append(('exit-u-r', (p[0] + OFFSET, p[1] - along - h, w, h)))
+            out.append(('exit-u-l', (p[0] - OFFSET - w, p[1] - along - h,
                                      w, h)))
         else:                                       # вниз
-            out.append(('exit-d-r', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
-            out.append(('exit-d-l', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
+            out.append(('exit-d-r', (p[0] + OFFSET, p[1] + along, w, h)))
+            out.append(('exit-d-l', (p[0] - OFFSET - w, p[1] + along, w, h)))
     return out
 
 
@@ -1628,12 +1646,14 @@ def bend_candidates(b, w, h):
     """Кандидаты «рядом со вторым waypoint» (первый изгиб стрелки).
 
     Четыре угла вокруг точки изгиба b: вниз-вправо (внутрь угла), вниз-
-    влево, вверх-вправо, вверх-влево — по OFFSET от точки.
+    влево, вверх-вправо, вверх-влево — вплотную к waypoint (FLOW_LABEL_GAP):
+    подпись ложится в угол изгиба, как в исходных схемах.
     """
-    return [('bend-rd', (b[0] + OFFSET, b[1] + OFFSET, w, h)),
-            ('bend-ld', (b[0] - OFFSET - w, b[1] + OFFSET, w, h)),
-            ('bend-ru', (b[0] + OFFSET, b[1] - OFFSET - h, w, h)),
-            ('bend-lu', (b[0] - OFFSET - w, b[1] - OFFSET - h, w, h))]
+    g = FLOW_LABEL_GAP
+    return [('bend-rd', (b[0] + g, b[1] + g, w, h)),
+            ('bend-ld', (b[0] - g - w, b[1] + g, w, h)),
+            ('bend-ru', (b[0] + g, b[1] - g - h, w, h)),
+            ('bend-lu', (b[0] - g - w, b[1] - g - h, w, h))]
 
 
 def msg_candidates(wps, w, h):

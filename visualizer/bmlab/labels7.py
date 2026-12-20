@@ -45,7 +45,8 @@ LABEL_FONT = 12.0                # кегль подписи, ед. сетки (
 CHAR_W = 0.56 * LABEL_FONT       # ширина символа — 6.72 (как в оценках шага 3)
 LINE_H = 1.16 * LABEL_FONT       # высота строки — 13.92
 LABEL_MAX_W = 150.0              # макс. ширина плашки подписи (22 символа)
-OFFSET = 10.0                    # отступ от точки выхода/изгиба/маркера (зазор до линии)
+OFFSET = 10.0                    # отступ от точки выхода/маркера/элемента (зазор до линии)
+FLOW_LABEL_GAP = 2.0             # подпись ветки у изгиба — вплотную к waypoint
 EPS = 1e-6
 MAX_PASSES = 100                 # предохранитель цикла стабилизации
 
@@ -195,25 +196,29 @@ def exit_candidates(p, q, w, h):
     Горизонтальный выход: подпись под линией у выхода (вправо/влево от
     точки); запасной — над линией. Вертикальный выход: подпись сбоку от
     линии над (вверх) или под (вниз) точкой выхода; запасной — с другой
-    стороны линии. Смещение — OFFSET.
+    стороны линии. От линии — OFFSET; вдоль линии — OFFSET, но не дальше
+    середины отрезка: у короткой стрелки подпись встаёт по центру и не
+    наезжает на блок-цель.
     """
     out = []
     if abs(p[1] - q[1]) < EPS:                      # горизонтальный выход
+        along = min(OFFSET, max(0.0, (abs(q[0] - p[0]) - w) / 2.0))
         if q[0] > p[0]:                             # вправо
-            out.append(('exit-r-dn', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
-            out.append(('exit-r-up', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
+            out.append(('exit-r-dn', (p[0] + along, p[1] + OFFSET, w, h)))
+            out.append(('exit-r-up', (p[0] + along, p[1] - OFFSET - h, w, h)))
         else:                                       # влево
-            out.append(('exit-l-dn', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
-            out.append(('exit-l-up', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+            out.append(('exit-l-dn', (p[0] - along - w, p[1] + OFFSET, w, h)))
+            out.append(('exit-l-up', (p[0] - along - w, p[1] - OFFSET - h,
                                       w, h)))
     else:                                           # вертикальный выход
+        along = min(OFFSET, max(0.0, (abs(q[1] - p[1]) - h) / 2.0))
         if q[1] < p[1]:                             # вверх
-            out.append(('exit-u-r', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
-            out.append(('exit-u-l', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+            out.append(('exit-u-r', (p[0] + OFFSET, p[1] - along - h, w, h)))
+            out.append(('exit-u-l', (p[0] - OFFSET - w, p[1] - along - h,
                                      w, h)))
         else:                                       # вниз
-            out.append(('exit-d-r', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
-            out.append(('exit-d-l', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
+            out.append(('exit-d-r', (p[0] + OFFSET, p[1] + along, w, h)))
+            out.append(('exit-d-l', (p[0] - OFFSET - w, p[1] + along, w, h)))
     return out
 
 
@@ -221,12 +226,14 @@ def bend_candidates(b, w, h):
     """Кандидаты «рядом со вторым waypoint» (первый изгиб стрелки).
 
     Четыре угла вокруг точки изгиба b: вниз-вправо (внутрь угла), вниз-
-    влево, вверх-вправо, вверх-влево — по OFFSET от точки.
+    влево, вверх-вправо, вверх-влево — вплотную к waypoint (FLOW_LABEL_GAP):
+    подпись ложится в угол изгиба, как в исходных схемах.
     """
-    return [('bend-rd', (b[0] + OFFSET, b[1] + OFFSET, w, h)),
-            ('bend-ld', (b[0] - OFFSET - w, b[1] + OFFSET, w, h)),
-            ('bend-ru', (b[0] + OFFSET, b[1] - OFFSET - h, w, h)),
-            ('bend-lu', (b[0] - OFFSET - w, b[1] - OFFSET - h, w, h))]
+    g = FLOW_LABEL_GAP
+    return [('bend-rd', (b[0] + g, b[1] + g, w, h)),
+            ('bend-ld', (b[0] - g - w, b[1] + g, w, h)),
+            ('bend-ru', (b[0] + g, b[1] - g - h, w, h)),
+            ('bend-lu', (b[0] - g - w, b[1] - g - h, w, h))]
 
 
 def msg_candidates(wps, w, h):
