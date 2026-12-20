@@ -22,9 +22,9 @@ docs/step-07-labels.md, псевдокод — pseudocode/step-07-labels.md.
 входят в габарит элемента (шаг 3), тексты артефактов рисуются с
 артефактом.
 
-Размер подписи — `min_label(text)`: перенос по словам без разрыва слова,
-из всех ширин выбирается дающая минимальную площадь плашки (при равной
-площади — меньше строк).
+Размер подписи — `plate_size(text)`: ширина плашки ограничена константой
+LABEL_MAX_W (150 ед. = 22 символа); слова набиваются в строку жадно, слово,
+не влезающее в остаток строки, переносится на следующую (слово не рвётся).
 
 Размещение — цикл до стабилизации. Для каждой подписи в порядке (линии
 тока в порядке XML → потоки сообщений в порядке XML → ассоциации в порядке
@@ -43,12 +43,13 @@ from .arrows4 import resolve_artifacts
 LABEL_FONT = 12.0                # кегль подписи, ед. сетки (DI-подписи ≈ 14)
 CHAR_W = 0.56 * LABEL_FONT       # ширина символа — 6.72 (как в оценках шага 3)
 LINE_H = 1.16 * LABEL_FONT       # высота строки — 13.92
+LABEL_MAX_W = 150.0              # макс. ширина плашки подписи (22 символа)
 OFFSET = 10.0                    # отступ от точки выхода/изгиба/маркера (зазор до линии)
 EPS = 1e-6
 MAX_PASSES = 100                 # предохранитель цикла стабилизации
 
 
-# --- 7a. Размер подписи: наименьшая плашка (перенос по словам) --------------
+# --- 7a. Размер подписи: плашка ограниченной ширины (перенос по словам) -----
 
 def wrap_words(words, cap):
     """Разбить слова на строки не длиннее cap символов (слово не рвётся)."""
@@ -65,28 +66,23 @@ def wrap_words(words, cap):
     return lines
 
 
-def min_label(text):
-    """Наименьшая подпись: (w, h, lines).
+def plate_size(text):
+    """Размер плашки подписи: (w, h, lines).
 
-    Перебираются все ширины переноса (от длины самого длинного слова до
-    длины всей строки); перенос — по словам, слово не разрывается. Из
-    вариантов выбирается плашка минимальной площади (w·h); при равной
-    площади — с меньшим числом строк, затем с меньшей шириной.
+    Ширина плашки ограничена константой LABEL_MAX_W: слова набиваются в
+    строку жадно — слово, которое «заехало» за константу (не влезло в
+    остаток строки), переносится на следующую; слово не разрывается (слово
+    длиннее константы занимает строку целиком). w — ширина самой длинной
+    строки, h — число строк · LINE_H.
     """
     words = text.split()
     if not words:
         return 0.0, 0.0, []
-    longest = max(len(w) for w in words)
-    total = len(text)
-    best = None
-    for cap in range(longest, total + 1):
-        lines = wrap_words(words, cap)
-        w = max(len(line) for line in lines) * CHAR_W
-        h = len(lines) * LINE_H
-        key = (round(w * h, 4), len(lines), w)
-        if best is None or key < best[0]:
-            best = (key, w, h, lines)
-    return best[1], best[2], best[3]
+    cap = int(LABEL_MAX_W / CHAR_W)
+    lines = wrap_words(words, cap)
+    w = max(len(line) for line in lines) * CHAR_W
+    h = len(lines) * LINE_H
+    return w, h, lines
 
 
 # --- 7b. Геометрия раскладки и сбор подписей ---------------------------------
@@ -144,7 +140,7 @@ def geometry(state, diagram, grid, items):
 
 
 def collect_labels(diagram, geo):
-    """Подписи шага: размер (min_label), вид, текст, якорь.
+    """Подписи шага: размер (plate_size), вид, текст, якорь.
 
     Порядок: линии тока (XML) → потоки сообщений (XML) → ассоциации (XML).
     Подписи задач/подпроцессов не собираются — у задач в BPMN внешней
@@ -159,7 +155,7 @@ def collect_labels(diagram, geo):
         src = diagram.flows[f['id']]['source']
         outs = diagram.nodes[src]['outgoing']
         first = bool(outs) and outs[0] == f['id']
-        w, h, lines = min_label(name)
+        w, h, lines = plate_size(name)
         out.append({'kind': 'flow', 'id': f['id'], 'text': name, 'w': w,
                     'h': h, 'lines': lines, 'first': first,
                     'waypoints': f['waypoints']})
@@ -167,14 +163,14 @@ def collect_labels(diagram, geo):
         name = (f.get('name') or '').strip()
         if not name:
             continue
-        w, h, lines = min_label(name)
+        w, h, lines = plate_size(name)
         out.append({'kind': 'message', 'id': f['id'], 'text': name, 'w': w,
                     'h': h, 'lines': lines, 'waypoints': f['waypoints']})
     for a in geo['assoc']:
         name = (a.get('name') or '').strip()
         if not name:
             continue
-        w, h, lines = min_label(name)
+        w, h, lines = plate_size(name)
         out.append({'kind': 'assoc', 'id': a['id'], 'text': name, 'w': w,
                     'h': h, 'lines': lines, 'p0': a['p0'], 'p1': a['p1']})
     return out

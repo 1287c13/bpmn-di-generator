@@ -3,7 +3,7 @@
   <bpmn:collaboration id="Collaboration_0bqf8di">
     <bpmn:participant id="Participant_13dcy02" name="Some process" processRef="Process_1" />
     <bpmn:messageFlow id="MessageFlow_1" name="Далеко-далеко за словесными горами в стране гласных и согласных живут рыбные тексты. Вдали от всех живут они" sourceRef="Activity_0l7rr36" targetRef="Activity_0713eoy" />
-    <bpmn:messageFlow id="MessageFlow_2" name="рыбные" sourceRef="Activity_03wwucl" targetRef="Activity_1kvqvsf" />
+    <bpmn:messageFlow id="MessageFlow_2" name="живут рыбные тексты." sourceRef="Activity_03wwucl" targetRef="Activity_1kvqvsf" />
     <bpmn:messageFlow id="MessageFlow_3" name="тексты" sourceRef="Activity_0ta7rb1" targetRef="Activity_1ncukmy" />
   </bpmn:collaboration>
   <bpmn:process id="Process_1" isExecutable="false">
@@ -667,7 +667,7 @@
         <di:waypoint x="760" y="750" />
         <di:waypoint x="760" y="1010" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="768" y="870" width="40" height="14" />
+          <dc:Bounds x="768" y="870" width="134" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="MessageFlow_3_di" bpmnElement="MessageFlow_3">

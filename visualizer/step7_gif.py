@@ -29,7 +29,7 @@ from bmlab import compress5, grid3, labels7
 from bmlab.arrows4 import route_sequence_flows
 from bmlab.gifs import prepare_frames, save_gif
 from bmlab.model import Diagram
-from step3_gif import LABEL_MIN_FONT, artifact_svg, element_svg
+from step3_gif import artifact_svg, element_svg
 from step4_gif import flow_svg
 from step5_gif import (BORDER_SW, CROSS, INK, NETWORK, NETWORK_SW, SUBNET,
                        SUBNET_SW, make_plan)
@@ -53,13 +53,21 @@ PNG_NAME = 'step-07-labels.png'
 
 
 def label_svg(lab, X, Y, s, k):
-    """Подпись в кадре: строки текста, отцентрованные в плашке (rect)."""
+    """Подпись в кадре: строки текста, вписанные в плашку (rect).
+
+    Кегль подбирается так, чтобы текст помещался в плашку: по высоте
+    (строка = h / n, кегль 0.80 от строки) и по ширине (самая длинная
+    строка: len · 0.56 · fs ≤ w); текст центрируется по плашке.
+    """
     x, y, w, h = lab['rect']
     lines = lab['lines']
     n = max(1, len(lines))
-    fs = max((h * s / n) * 0.80, LABEL_MIN_FONT * k)
-    pitch = max(h * s / n, fs * 1.16)
-    top = Y(y) + (h * s - pitch * len(lines)) / 2.0
+    max_len = max(1, max(len(line) for line in lines))
+    fs_h = (h * s / n) * 0.80
+    fs_w = (w * s) / (max_len * 0.56)
+    fs = min(fs_h, fs_w)
+    pitch = h * s / n
+    top = Y(y) + (h * s - pitch * n) / 2.0
     out = []
     for i, line in enumerate(lines):
         out.append('<text x="%.2f" y="%.2f" font-family="Segoe UI, Arial, '
