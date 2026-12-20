@@ -140,11 +140,12 @@ Ev_3.1; шаги 1…5 по цепочке.
 
 ## Где это в коде
 
-* прототип: `bpmn-di-generator.py` — `add_structure_attrs` (ветки) и
-  `calc_grid_structure` (шаги);
+* прототип: `bpmn-di-generator.py` — `assign_branches` (ветки) и
+  `assign_steps` (шаги); исторические имена (`add_structure_attrs`,
+  `calc_grid_structure`) — в истории git (до переписывания прототипа);
 * визуализация: `visualizer/step1_gif.py` берёт значения прямо из
-  прототипа (`StepRun.pass_branches`, `pass_columns`), порядок присвоения
-  шагов пишется журналом присвоения `col`;
+  прототипа (`bmlab.proto.StepRun`: `pass_branches`, `pass_columns`),
+  порядок присвоения шагов пишется журналом присвоения `col`;
 * сверка: `probes/probe_cols.py` (в песочнице) печатает ветки и шаги по
   элементам.
 

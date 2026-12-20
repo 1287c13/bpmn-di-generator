@@ -1,1086 +1,2678 @@
-import xml.etree.ElementTree as ElementTree
-from typing import List, Literal, Dict, Set, Tuple, Optional, cast
-from functools import reduce
-import tkinter as tk
-from tkinter import filedialog
-import re
+"""BPMN DI generator — автоматическая раскладка BPMN-схемы.
+
+Алгоритм — «пересборка по шагам» (readme.md, pseudocode/):
+
+    шаг 1     ветки и шаги (обход в ширину);
+    шаг 2–3   модель сетки, размеры и размещение элементов и артефактов;
+    шаг 4     линии тока (sequence flow);
+    шаг 5     сжатие раскладки;
+    шаг 6     потоки сообщений и ассоциации;
+    шаг 7     подписи;
+    шаг 8     полосные сжатия.
+
+Запуск: python bpmn-di-generator.py (нужен Python 3.8+).
+Окно: «Выбрать файл» → «Пересчитать di слой» → «Сохранить файл»;
+рядом с исходным появляется файл с постфиксом -autolayout — в нём
+переписан DI-слой: фигуры элементов, артефакты, дорожки, рёбра линий
+тока, сообщений и ассоциаций, подписи.
+
+Файл организован по шагам алгоритма: разделы «Шаг 1» … «Шаг 8», затем
+конвейер раскладки, запись DI-слоя и окно. В docstring каждой функции —
+ссылка на правила (readme.md, «Алгоритм: пересборка по шагам»).
+"""
 import os.path
-from tkinter import ttk
-import itertools
-from collections import Counter
-from copy import deepcopy
+import re
+import xml.etree.ElementTree as ElementTree
+
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+
+# ============================================================================
+# Константы шагов (значения — из readme.md и pseudocode/)
+# ============================================================================
+
+# --- шаг 2–3: резервы ячейки сетки ----------------------------------------
+ARTIFACT_RING = 10.0    # R — кольцо резерва артефактов (по всем сторонам)
+LINE_BAND = 8.0         # L — полоса резерва линий (над и под элементом)
+ARTIFACT_GAP = 8.0      # G — мин. зазор между артефактом и объектом
+CORRIDOR_MIN = 8.0      # g — пустой коридор (базовый размер ячейки сетки)
+
+# --- шаг 4: линии тока -----------------------------------------------------
+VISUAL_INDENT = 12.5    # v прототипа (поле ячейки); подпись first + (v/2, v/2)
+
+# --- шаг 6: потоки сообщений и ассоциации ----------------------------------
+L = LINE_BAND           # полоса резерва линий — базовая единица шага
+PORT = 2 * L            # 16 — отступ порта (створа) от края бокса
+BAND = L                # 8 — отступ оси коридора от стороны бокса
+CONFLICT_SHIFT = 2 * L  # 16 — шаг сдвига уровня коридора при наложении
+VERT_SHIFT = 2 * L      # 16 — шаг развода вертикалей при наложении
+CONFLICT_TRIES = 16     # максимум шагов сдвига коридора
+
+# --- шаг 7: подписи --------------------------------------------------------
+LABEL_FONT = 12.0       # кегль подписи, ед. сетки (DI-подписи ≈ 14)
+CHAR_W = 0.56 * LABEL_FONT   # ширина символа — 6.72
+LINE_H = 1.16 * LABEL_FONT   # высота строки — 13.92
+LABEL_MAX_W = 150.0     # макс. ширина плашки подписи (22 символа)
+OFFSET = 10.0           # отступ подписи от точки выхода/изгиба/маркера
+MAX_PASSES = 100        # предохранитель цикла стабилизации шага 7
+
+# --- шаг 8: полосные сжатия ------------------------------------------------
+SPACE = 20.0            # запас пространства, остающийся между объектами
+EPS_SEG = 1e-3          # отрезок короче — нулевой (вырожденный)
+MAX_ROUNDS = 25         # предохранитель внешнего цикла
+
+# --- прочее -----------------------------------------------------------------
+EPS = 1e-6              # порог сравнения координат
+MIN_SIZE = CORRIDOR_MIN  # g — пустой коридор (шаг 5)
+POOL_HEADER = 30.0      # ширина шапки пула (полоса Participant слева)
+
+# ============================================================================
+# Модель схемы: разбор BPMN XML — структура процесса и исходный DI-слой
+# ============================================================================
+
+NS = {
+    'bpmn': 'http://www.omg.org/spec/BPMN/20100524/MODEL',
+    'bpmndi': 'http://www.omg.org/spec/BPMN/20100524/DI',
+    'dc': 'http://www.omg.org/spec/DD/20100524/DC',
+    'di': 'http://www.omg.org/spec/DD/20100524/DI',
+}
+
+FLOW_NODE_TAGS = {
+    'startEvent', 'endEvent', 'task', 'userTask', 'serviceTask', 'scriptTask',
+    'manualTask', 'sendTask', 'receiveTask', 'subProcess', 'callActivity',
+    'exclusiveGateway', 'parallelGateway', 'inclusiveGateway',
+    'eventBasedGateway', 'complexGateway', 'intermediateCatchEvent',
+    'intermediateThrowEvent', 'boundaryEvent',
+}
+
+
+def _local(tag):
+    return tag.split('}')[-1]
+
+
+def _flow_refs(node, name):
+    """Ссылки <bpmn:incoming>/<bpmn:outgoing> в порядке их объявления."""
+    return [r.text.strip() for r in node.findall('bpmn:%s' % name, NS)
+            if r.text]
+
+
+class Diagram:
+    """Разбор BPMN-файла: структура процесса + исходный DI-слой."""
+
+    def __init__(self, path=None, xml_text=None):
+        if xml_text is None:
+            with open(path, 'r', encoding='utf-8') as f:
+                xml_text = f.read()
+        root = ElementTree.fromstring(xml_text)
+        self.nodes = {}
+        self.flows = {}
+        self.message_flows = {}
+        self.lanes = []
+        self.associations = {}
+        self.artifacts = {}
+        self.di_shapes = {}
+        self.di_lanes = {}
+        self.di_edges = {}
+        self._parse_process(root)
+        self._parse_message_flows(root)
+        self._parse_di(root)
+
+    def _parse_process(self, root):
+        process = root.find('bpmn:process', NS)
+        if process is None:
+            raise ValueError('no <bpmn:process> in file')
+        self.process_id = process.get('id')
+
+        def walk(node, parent_id):
+            for child in node:
+                tag = _local(child.tag)
+                if tag in FLOW_NODE_TAGS:
+                    nid = child.get('id')
+                    self.nodes[nid] = {
+                        'id': nid, 'tag': tag,
+                        'name': child.get('name') or '',
+                        'parent': parent_id,
+                        'incoming': _flow_refs(child, 'incoming'),
+                        'outgoing': _flow_refs(child, 'outgoing'),
+                    }
+                    if tag == 'subProcess':
+                        walk(child, nid)
+                elif tag == 'sequenceFlow':
+                    fid = child.get('id')
+                    self.flows[fid] = {
+                        'id': fid,
+                        'name': child.get('name') or '',
+                        'source': child.get('sourceRef'),
+                        'target': child.get('targetRef'),
+                    }
+                elif tag == 'association':
+                    aid = child.get('id')
+                    self.associations[aid] = {
+                        'id': aid,
+                        'name': child.get('name') or '',
+                        'source': child.get('sourceRef'),
+                        'target': child.get('targetRef'),
+                    }
+                elif tag in ('textAnnotation', 'dataObjectReference'):
+                    aid = child.get('id')
+                    text_el = child.find('bpmn:text', NS)
+                    self.artifacts[aid] = {
+                        'id': aid, 'tag': tag,
+                        'name': child.get('name') or '',
+                        'text': (text_el.text or '')
+                        if text_el is not None else '',
+                    }
+                elif tag == 'laneSet':
+                    for lane in child.findall('bpmn:lane', NS):
+                        refs = [r.text.strip()
+                                for r in lane.findall('bpmn:flowNodeRef', NS)
+                                if r.text]
+                        self.lanes.append({
+                            'id': lane.get('id'),
+                            'name': lane.get('name') or '',
+                            'nodes': refs,
+                        })
+
+        walk(process, None)
+        self.lane_ids = {lane['id'] for lane in self.lanes}
+        self._node_lane = {}
+        for idx, lane in enumerate(self.lanes):
+            for nid in lane['nodes']:
+                self._node_lane[nid] = idx
+
+    def _parse_message_flows(self, root):
+        """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""
+        for el in root.iter():
+            if _local(el.tag) == 'messageFlow':
+                fid = el.get('id')
+                self.message_flows[fid] = {
+                    'id': fid,
+                    'name': el.get('name') or '',
+                    'source': el.get('sourceRef'),
+                    'target': el.get('targetRef'),
+                }
+
+    def _parse_di(self, root):
+        for el in root.iter():
+            tag = _local(el.tag)
+            if tag == 'BPMNShape':
+                ref = el.get('bpmnElement')
+                bounds = el.find('dc:Bounds', NS)
+                if bounds is None or ref is None:
+                    continue
+                data = {
+                    'x': float(bounds.get('x')),
+                    'y': float(bounds.get('y')),
+                    'w': float(bounds.get('width')),
+                    'h': float(bounds.get('height')),
+                }
+                label = el.find('bpmndi:BPMNLabel', NS)
+                if label is not None:
+                    lb = label.find('dc:Bounds', NS)
+                    if lb is not None:
+                        data['label_x'] = float(lb.get('x'))
+                        data['label_y'] = float(lb.get('y'))
+                        data['label_w'] = float(lb.get('width'))
+                        data['label_h'] = float(lb.get('height'))
+                if ref in self.lane_ids or ref.startswith('Participant'):
+                    self.di_lanes[ref] = data
+                else:
+                    self.di_shapes[ref] = data
+            elif tag == 'BPMNEdge':
+                ref = el.get('bpmnElement')
+                if ref is None:
+                    continue
+                waypoints = []
+                for wp in el.findall('di:waypoint', NS):
+                    waypoints.append((float(wp.get('x')), float(wp.get('y'))))
+                data = {'waypoints': waypoints}
+                label = el.find('bpmndi:BPMNLabel', NS)
+                if label is not None:
+                    lb = label.find('dc:Bounds', NS)
+                    if lb is not None:
+                        data['label'] = {
+                            'x': float(lb.get('x')), 'y': float(lb.get('y')),
+                            'w': float(lb.get('width')),
+                            'h': float(lb.get('height')),
+                        }
+                self.di_edges[ref] = data
+
+    def lane_index(self, node_id):
+        """Индекс дорожки (0-based) для узла, либо None."""
+        return self._node_lane.get(node_id)
+
+    def nodes_in_subprocess(self, sp_id):
+        return [nid for nid, n in self.nodes.items() if n['parent'] == sp_id]
+
+
+# ============================================================================
+# Шаг 1. Ветки и шаги (обход в ширину) — pseudocode/step-01
+# ============================================================================
+
+def outgoing(diagram, eid):
+    """Цели исходящих связей в порядке <bpmn:outgoing> элемента (XML)."""
+    return [diagram.flows[f]['target']
+            for f in diagram.nodes[eid]['outgoing'] if f in diagram.flows]
+
+
+def incoming(diagram, eid):
+    """Источники входящих связей в порядке <bpmn:incoming> элемента."""
+    return [diagram.flows[f]['source']
+            for f in diagram.nodes[eid]['incoming'] if f in diagram.flows]
+
+
+def structure_elements(diagram, sp_id=None):
+    """Элементы структуры: процесс (sp_id=None) или подпроцесс sp_id.
+
+    Порядок — порядок объявления в XML (узлы подпроцесса сюда не попадают:
+    у них другой parent, это отдельная структура со своей нумерацией).
+    """
+    return [nid for nid, n in diagram.nodes.items() if n['parent'] == sp_id]
+
+
+def _start_events(diagram, elems):
+    return [e for e in elems if diagram.nodes[e]['tag'] == 'startEvent']
+
+
+def assign_branches(diagram, elems):
+    """Ветки — обход со стеком (LIFO); псевдокод шага 1a.
+
+    Первая исходящая связь продолжает ветку элемента, остальные
+    откладываются в стек и получают следующий номер после конца цепочки
+    (стек разбирается с конца). Уже размеченный узел (слияние) остаётся
+    в своей ветке; цепочка идёт сквозь него.
+    """
+    branch = {}
+    stack = []
+
+    def walk(e, num):
+        cur = e
+        while True:
+            tg = outgoing(diagram, cur)
+            if not tg:
+                return
+            stack.extend(tg[1:])        # остальные — отложенные начала ветвей
+            nxt = tg[0]                 # первая связь — продолжение ветки
+            if nxt not in branch:
+                branch[nxt] = num
+            cur = nxt                   # уже размеченный идём насквозь
+
+    counter = 0
+    for s in _start_events(diagram, elems):
+        if s not in branch:
+            counter += 1
+            branch[s] = counter
+            walk(s, counter)
+        while stack:                    # разбор стека с конца (LIFO)
+            x = stack.pop()
+            if x not in branch:
+                counter += 1
+                branch[x] = counter
+                walk(x, counter)
+    return branch
+
+
+def assign_steps(diagram, elems):
+    """Шаги — волна в ширину, слияние ждёт все входы; псевдокод шага 1b.
+
+    Стартовые события — шаг 1; шаг элемента — 1 + максимум по входам.
+    """
+    step = {}
+    wave = list(_start_events(diagram, elems))
+    delayed = []
+    k = 1
+    while wave:
+        next_wave = []
+        for e in wave:
+            if e in step:
+                continue
+            src = incoming(diagram, e)
+            if len(src) < 2:            # старт или обычное продолжение
+                step[e] = k
+                next_wave.extend(outgoing(diagram, e))
+            elif e not in delayed:      # слияние — ждём все входы
+                delayed.append(e)
+        for e in list(delayed):         # в порядке добавления в очередь
+            if e in step:
+                delayed.remove(e)
+                continue
+            src = incoming(diagram, e)
+            if all(s in step for s in src) and \
+                    not any(step.get(s) == k for s in src):
+                step[e] = k
+                next_wave.extend(outgoing(diagram, e))
+                delayed.remove(e)
+        wave = next_wave
+        k += 1
+    return step
+
+
+# ============================================================================
+# Шаг 3. Размеры элементов и размещение в сети — pseudocode/step-03
+# ============================================================================
+
+def element_size(diagram, eid):
+    """Размер элемента — его форма из DI-слоя (габарит = форма).
+
+    Внешняя подпись (BPMNLabel из DI) в габарит не входит: место под неё
+    в ячейке не резервируется. Подписи событий и шлюзов расставляет шаг 7
+    (рядом с элементом, первая свободная сторона), а стрелки шага 4
+    цепляются к серединам сторон формы — габарит равен форме.
+
+    TODO (1): считать размер по правилам текста (шрифт, переносы, отступы);
+        подписи артефактов, событий и шлюзов входят в расчёт, подписи
+        стрелок — нет.
+    TODO (2): размер подпроцесса — рекурсивно: прогнать все проходы
+        алгоритма для его собственной структуры; пока у подпроцесса
+        размер-заглушка из DI.
+    """
+    b = diagram.di_shapes[eid]
+    return {
+        'w': b['w'], 'h': b['h'],
+        'shape': {'dx': 0.0, 'dy': 0.0, 'w': b['w'], 'h': b['h']},
+        'label': None,
+    }
+
+
+def role_of(diagram, eid):
+    """Роль элемента — номер его дорожки в laneSet (с 1)."""
+    idx = diagram.lane_index(eid)
+    return None if idx is None else idx + 1
+
+
+def assign_roles(diagram, elems, branch):
+    """Роли (дорожки) элементов структуры — правило P4 (шаг 4).
+
+    База — дорожка laneSet, в которой элемент перечислен (flowNodeRef).
+    События и шлюзы переназначаются: если ветка элемента совпадает с
+    веткой ПЕРВОГО входящего источника (<bpmn:incoming> в порядке XML),
+    роль = роль этого источника (из кэша — если источник сам переназначен,
+    — иначе его дорожка laneSet); значение кэшируется и передаётся дальше
+    по цепочке. Иначе — своя дорожка laneSet. Обход — в порядке XML.
+    """
+    cache = {}
+    roles = {}
+    for eid in elems:                      # порядок XML
+        node = diagram.nodes[eid]
+        base = role_of(diagram, eid)
+        role = base
+        if 'Event' in node['tag'] or 'Gateway' in node['tag']:
+            srcs = [diagram.flows[f]['source'] for f in node['incoming']
+                    if f in diagram.flows]
+            if srcs and branch.get(eid) is not None \
+                    and branch.get(eid) == branch.get(srcs[0]):
+                src_role = cache.get(srcs[0]) or role_of(diagram, srcs[0])
+                if src_role is not None:
+                    role = src_role
+                    cache[eid] = role
+        roles[eid] = role
+    return roles
+
+
+def artifact_size(diagram, aid):
+    """Габарит артефакта (форма ∪ подпись) из DI-слоя — для кольца резерва."""
+    b = diagram.di_shapes[aid]
+    sx, sy, sw, sh = b['x'], b['y'], b['w'], b['h']
+    x0, y0, x1, y1 = sx, sy, sx + sw, sy + sh
+    label_rect = None
+    if b.get('label_w') is not None:
+        label_rect = (b['label_x'], b['label_y'], b['label_w'], b['label_h'])
+        x0, y0 = min(x0, label_rect[0]), min(y0, label_rect[1])
+        x1 = max(x1, label_rect[0] + label_rect[2])
+        y1 = max(y1, label_rect[1] + label_rect[3])
+    label = None
+    if label_rect is not None:
+        lx, ly, lw, lh = label_rect
+        label = {'dx': lx - x0, 'dy': ly - y0, 'w': lw, 'h': lh}
+    return {
+        'w': x1 - x0, 'h': y1 - y0,
+        'shape': {'dx': sx - x0, 'dy': sy - y0, 'w': sw, 'h': sh},
+        'label': label,
+    }
+
+
+def element_artifacts(diagram, elems):
+    """Артефакты структуры, привязанные ассоциациями к её элементам.
+
+    Возвращает {id элемента: [артефакт, ...]}. Артефакт — словарь с габаритом
+    ('w', 'h', 'shape', 'label'), тегом, текстом/именем и ориентацией:
+    'horizontal' — вдоль длинной стороны, 'thickness' — толщина для кольца
+    резерва артефактов.
+    """
+    hosts = set(elems)
+    out = {}
+    for assoc in diagram.associations.values():
+        src, tgt = assoc['source'], assoc['target']
+        if src in hosts and tgt in diagram.artifacts:
+            host, aid = src, tgt
+        elif tgt in hosts and src in diagram.artifacts:
+            host, aid = tgt, src
+        else:
+            continue
+        art = dict(diagram.artifacts[aid])
+        art.update(artifact_size(diagram, aid))
+        if art['label'] is not None:
+            art['label'] = dict(art['label'], text=art['name'])
+        art['horizontal'] = art['w'] >= art['h']
+        art['thickness'] = art['h'] if art['horizontal'] else art['w']
+        out.setdefault(host, []).append(art)
+    return out
+
+
+class Grid:
+    """Сеть структуры: столбцы (шаг, ветка) × строки (роль, ветка)."""
+
+    def __init__(self, n_steps, n_branches, n_roles):
+        self.n_steps = n_steps
+        self.n_branches = n_branches
+        self.n_roles = n_roles
+        self.cols = [(s, b) for s in range(1, n_steps + 1)
+                     for b in range(1, n_branches + 1)]
+        self.rows = [(r, b) for r in range(1, n_roles + 1)
+                     for b in range(1, n_branches + 1)]
+        self.col_index = {key: i for i, key in enumerate(self.cols)}
+        self.row_index = {key: i for i, key in enumerate(self.rows)}
+        self.widths = [CORRIDOR_MIN] * len(self.cols)
+        self.heights = [CORRIDOR_MIN] * len(self.rows)
+
+    def slot(self, step, branch, role):
+        """Индексы (столбец, строка) слота элемента: ячейка (b, b) тайла."""
+        return (self.col_index[(step, branch)],
+                self.row_index[(role, branch)])
+
+
+def required_cell(item):
+    """Требуемый размер ячейки: габарит элемента + резервы + артефакты.
+
+    Кольцо резерва артефактов R = max(ARTIFACT_RING, толщина привязанных
+    артефактов + 2·ARTIFACT_GAP): артефакт центрируется в полосе кольца
+    и отстоит от резерва элемента и от края ячейки не меньше чем на G.
+    Артефакт лежит вдоль длинной стороны, его длина должна влезть в
+    свободный отрезок кольца вне конфликтных зон (отступ max(L, G) от
+    углов) — поэтому ячейка растёт и под длину артефакта.
+    """
+    ring = item.get('ring', ARTIFACT_RING)
+    inset = max(LINE_BAND, ARTIFACT_GAP)
+    w = item['w'] + 2 * ring
+    h = item['h'] + 2 * LINE_BAND + 2 * ring
+    for art in item.get('artifacts', ()):
+        if art['horizontal']:
+            w = max(w, art['w'] + 2 * ring + 2 * inset)
+        else:
+            h = max(h, art['h'] + 2 * ring + 2 * inset)
+    return w, h
+
+
+def build_network(diagram, sp_id=None):
+    """Сеть структуры: элементы с позициями (ветка/шаг/роль/размер) и сетка.
+
+    Координаты и размеры ячеек пока базовые — сетка получает размеры по
+    мере размещения элементов (place).
+    """
+    elems = structure_elements(diagram, sp_id)
+    branch = assign_branches(diagram, elems)
+    step = assign_steps(diagram, elems)
+    roles = assign_roles(diagram, elems, branch)
+    artifacts = element_artifacts(diagram, elems)
+    items = []
+    for xml_idx, eid in enumerate(elems):
+        size = element_size(diagram, eid)
+        label = size['label']
+        if label is not None:
+            label = dict(label, text=diagram.nodes[eid]['name'])
+        arts = artifacts.get(eid, [])
+        ring = ARTIFACT_RING
+        if arts:                    # кольцо под артефакты + зазор G с двух сторон
+            ring = max(ring, max(a['thickness'] for a in arts)
+                       + 2 * ARTIFACT_GAP)
+        items.append({
+            'id': eid,
+            'tag': diagram.nodes[eid]['tag'],
+            'branch': branch[eid],
+            'step': step[eid],
+            'role': roles[eid],
+            'w': size['w'], 'h': size['h'],     # габарит = форма (шаг 3)
+            'shape': size['shape'],
+            'label': label,
+            'ring': ring,                       # толщина кольца артефактов
+            'artifacts': arts,
+            'xml_idx': xml_idx,
+        })
+    n_branches = max(it['branch'] for it in items)
+    n_steps = max(it['step'] for it in items)
+    n_roles = len(diagram.lanes) or max(it['role'] for it in items)
+    return Grid(n_steps, n_branches, n_roles), items
+
+
+def placement_order(items):
+    """Порядок постановки: по шагам, внутри шага — по номерам веток."""
+    return sorted(items, key=lambda it: (it['step'], it['branch'],
+                                         it['role'], it['xml_idx']))
+
+
+def offsets(sizes):
+    """Накопленные координаты границ ячеек: len(sizes)+1 значений."""
+    out = [0.0]
+    for size in sizes:
+        out.append(out[-1] + size)
+    return out
+
+
+def place(grid, item, widths=None, heights=None):
+    """Новая геометрия сетки после постановки элемента (без мутации grid).
+
+    Элемент занимает слот (step, branch, role): столбец (step, branch) и
+    строка (role, branch) — коридоры ветки — обязаны стать не меньше
+    требуемой ячейки элемента (max по уже размещённым).
+    """
+    ci, ri = grid.slot(item['step'], item['branch'], item['role'])
+    req_w, req_h = required_cell(item)
+    widths = list(grid.widths if widths is None else widths)
+    heights = list(grid.heights if heights is None else heights)
+    widths[ci] = max(widths[ci], req_w)
+    heights[ri] = max(heights[ri], req_h)
+    return widths, heights
+
+
+def element_center(widths, heights, col_idx, row_idx):
+    """Центр ячейки слота: центр габарита = центр формы элемента."""
+    xs = offsets(widths)
+    ys = offsets(heights)
+    return ((xs[col_idx] + xs[col_idx + 1]) / 2,
+            (ys[row_idx] + ys[row_idx + 1]) / 2)
+
+
+def artifact_rects(item, x0, y0, cell_w, cell_h):
+    """Где лежат артефакты элемента в кольце его ячейки (координаты сетки).
+
+    Конфликтные зоны (продолжение полос резерва линий в кольцо) — отрезки
+    от углов, артефакты их не занимают. Свободные отрезки кольца: по
+    горизонтали [R+gap, W−R−gap], по вертикали [R+gap, H−R−gap],
+    gap = max(L, G); артефакт в полосе кольца центрирован. Горизонтальные
+    артефакты — в нижнюю полосу кольца, вертикальные — в правую (несколько —
+    рядком). Возвращает [{'art', 'x', 'y'}] — левый верхний угол габарита
+    артефакта в координатах сетки.
+    """
+    ring = item.get('ring', ARTIFACT_RING)
+    gap = max(LINE_BAND, ARTIFACT_GAP)          # отступ от углов/зон + зазор
+    out = []
+    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
+    if horiz:
+        span0, span1 = x0 + ring + gap, x0 + cell_w - ring - gap
+        total = sum(a['w'] for a in horiz) + gap * (len(horiz) - 1)
+        cx = span0 + max(0.0, (span1 - span0 - total) / 2.0)
+        for art in horiz:
+            fy = y0 + cell_h - ring + (ring - art['h']) / 2.0
+            out.append({'art': art, 'x': cx, 'y': fy})
+            cx += art['w'] + gap
+    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
+    if vert:
+        span0, span1 = y0 + ring + gap, y0 + cell_h - ring - gap
+        total = sum(a['h'] for a in vert) + gap * (len(vert) - 1)
+        cy = span0 + max(0.0, (span1 - span0 - total) / 2.0)
+        for art in vert:
+            fx = x0 + cell_w - ring + (ring - art['w']) / 2.0
+            out.append({'art': art, 'x': fx, 'y': cy})
+            cy += art['h'] + gap
+    return out
+
+
+# ============================================================================
+# Шаг 4. Линии тока (sequence flow) — pseudocode/step-04
+# ============================================================================
+
+def handle(box, side):
+    """Хендл (A7): середина стороны формы (x, y, w, h); у шлюза — вершина."""
+    x, y, w, h = box
+    if side == 'r':
+        return (x + w, y + h / 2.0)
+    if side == 'l':
+        return (x, y + h / 2.0)
+    if side == 'b':
+        return (x + w / 2.0, y + h)
+    return (x + w / 2.0, y)              # 't'
+
+
+def element_box(it, grid, widths, heights):
+    """Габарит элемента (x, y, w, h): центр — центр его ячейки-слота."""
+    ci, ri = grid.slot(it['step'], it['branch'], it['role'])
+    cx, cy = element_center(widths, heights, ci, ri)
+    return (cx - it['w'] / 2.0, cy - it['h'] / 2.0, it['w'], it['h'])
+
+
+def grid_coords(grid, it):
+    """A2: c, r — номера столбца и строки сетки (1-based), как в прототипе."""
+    return (grid.col_index[(it['step'], it['branch'])] + 1,
+            grid.row_index[(it['role'], it['branch'])] + 1)
+
+
+def first_outgoing(diagram, node_id):
+    """A5: первая исходящая связь узла (порядок XML)."""
+    outs = diagram.nodes[node_id]['outgoing']
+    return outs[0] if outs else None
+
+
+def arrow_type(diagram, src, tgt, flow_id):
+    """A6: тип стрелки — лестница условий (первое сработавшее).
+
+    src, tgt — элементы с полями id, c, r. Шлюз — по подстроке 'Gateway'
+    в id (A4); «верхняя ветка» — первая исходящая связь шлюза (A5).
+    """
+    right = src['c'] < tgt['c']
+    down = src['r'] < tgt['r']
+    up = src['r'] > tgt['r']
+    s_gw = 'Gateway' in src['id']
+    t_gw = 'Gateway' in tgt['id']
+    if right and down and s_gw and flow_id != first_outgoing(diagram, src['id']):
+        return 'bl'
+    if right and down:
+        return 'rt'
+    if right and up and t_gw and flow_id != first_outgoing(diagram, tgt['id']):
+        return 'rb'
+    if right and up:
+        return 'tl'
+    if s_gw and t_gw and flow_id != first_outgoing(diagram, src['id']):
+        return 'bb'
+    if not right:
+        return 'tt'
+    return 'rl'
+
+
+def route_sequence_flows(diagram, grid, items, widths, heights):
+    """A1–A10: waypoints и подпись каждой sequenceFlow уровня процесса.
+
+    Перебор — в порядке XML (diagram.flows хранит связи в порядке
+    документа); связи, конец которых не в структуре (внутренние связи
+    подпроцессов), пропускаются. Возвращает {flow_id: {'id', 'kind',
+    'waypoints', 'label', 'name', 'type'}}; порядок ключей — порядок XML.
+    """
+    ext = []
+    for it in items:
+        e = dict(it)
+        e['c'], e['r'] = grid_coords(grid, it)
+        ext.append(e)
+    by_id = {e['id']: e for e in ext}
+    ys = offsets(heights)
+    out = {}
+    for fid, f in diagram.flows.items():
+        src = by_id.get(f['source'])
+        tgt = by_id.get(f['target'])
+        if src is None or tgt is None:
+            continue
+        a_type = arrow_type(diagram, src, tgt, fid)
+        first = handle(element_box(src, grid, widths, heights), a_type[0])
+        last = handle(element_box(tgt, grid, widths, heights), a_type[1])
+        if a_type in ('bl', 'tl'):
+            wps = [first, (first[0], last[1]), last]
+        elif a_type in ('rb', 'rt'):
+            wps = [first, (last[0], first[1]), last]
+        elif a_type == 'bb':
+            lower_row = max(src['r'], tgt['r'])
+            y_bb = ys[lower_row]           # нижняя граница строки lower_row
+            wps = [first, (first[0], y_bb), (last[0], y_bb), last]
+        else:                              # rl, tt
+            wps = [first, last]
+        label = (first[0] + VISUAL_INDENT / 2.0,
+                 first[1] + VISUAL_INDENT / 2.0)
+        out[fid] = {'id': fid, 'kind': 'sequence', 'waypoints': wps,
+                    'label': label, 'name': f.get('name', ''), 'type': a_type}
+    return out
+
+
+# --- A14. Развод артефактов с линиями --------------------------------------
+
+def _seg_crosses_rect(p, q, rect, eps=1e-6):
+    """Пересекает ли отрезок p–q внутренность прямоугольника (x, y, w, h)."""
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x + eps, y + eps, x + w - eps, y + h - eps
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
+
+
+def _art_hits(rect, segs):
+    return any(_seg_crosses_rect(p, q, rect) for p, q in segs)
+
+
+def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
+    """A14: развод артефактов с линиями — линия пересекла, артефакт в сторону.
+
+    Артефакт лежит в полосе кольца своей ячейки (`artifact_rects`).
+    `slots` — {id элемента: (ci, ri)}: слоты после сжатия (шаг 5), если
+    геометрия уже не совпадает с сеткой шага 3; по умолчанию — grid.slot.
+    После расчёта линий для каждого артефакта:
+      1) если ни один сегмент линии не пересекает его габарит — остаётся;
+      2) иначе сдвигается вдоль своей полосы (горизонтальный — по x,
+         вертикальный — по y) на минимальный сдвиг, освобождающий от всех
+         линий; сдвиг не выходит за свободный отрезок полосы (вне
+         конфликтных зон: `[R+gap, W−R−gap]` / `[R+gap, H−R−gap]`,
+         `gap = max(L, G)`);
+      3) если в своей полосе места нет — переносится в следующую полосу
+         кольца по периметру (по часовой: правая → нижняя → левая → верхняя)
+         и центрируется в её свободном отрезке;
+      4) если свободного места нет нигде — остаётся на месте.
+
+    `flows` — {flow_id: {'waypoints': [...]}} (маршруты sequence flow).
+    Возвращает {id элемента: [{'art', 'x', 'y'}, ...]} в координатах сетки.
+    """
+    xs = offsets(widths)
+    ys = offsets(heights)
+    segs = []
+    for fl in flows.values():
+        wps = fl['waypoints']
+        segs.extend(zip(wps, wps[1:]))
+    gap = max(LINE_BAND, ARTIFACT_GAP)
+    out = {}
+    for it in items:
+        if slots is not None:
+            ci, ri = slots[it['id']]
+        else:
+            ci, ri = grid.slot(it['step'], it['branch'], it['role'])
+        x0, y0 = xs[ci], ys[ri]
+        W, H = xs[ci + 1] - x0, ys[ri + 1] - y0
+        places = artifact_rects(it, x0, y0, W, H)
+        if not places:
+            continue
+        ring = it.get('ring', ARTIFACT_RING)
+        for pl in places:
+            art = pl['art']
+            w, h = art['w'], art['h']
+            x, y = pl['x'], pl['y']
+            if not _art_hits((x, y, w, h), segs):
+                continue
+            horiz = art['horizontal']
+            # 1) сдвиг вдоль своей полосы
+            if horiz:
+                lo = x0 + ring + gap
+                hi = x0 + W - ring - gap - w
+                cur = x
+            else:
+                lo = y0 + ring + gap
+                hi = y0 + H - ring - gap - h
+                cur = y
+            best = None
+            if hi >= lo - 1e-9:
+                cands = {lo, hi}
+                for p, q in segs:
+                    if horiz:
+                        cands.add(min(p[0], q[0]) - w)
+                        cands.add(max(p[0], q[0]))
+                    else:
+                        cands.add(min(p[1], q[1]) - h)
+                        cands.add(max(p[1], q[1]))
+                for c in sorted(cands, key=lambda t: abs(t - cur)):
+                    if c < lo - 1e-9 or c > hi + 1e-9:
+                        continue
+                    rect = (c, y, w, h) if horiz else (x, c, w, h)
+                    if not _art_hits(rect, segs):
+                        best = c
+                        break
+            if best is not None:
+                if horiz:
+                    pl['x'] = best
+                else:
+                    pl['y'] = best
+                continue
+            # 2) другая полоса кольца — по часовой от текущей
+            band = 'b' if horiz else 'r'
+            order = ['r', 'b', 'l', 't']
+            k = order.index(band)
+            for nb in order[k + 1:] + order[:k]:
+                if nb == 'b':
+                    cand = (x0 + (W - w) / 2.0,
+                            y0 + H - ring + (ring - h) / 2.0)
+                elif nb == 't':
+                    cand = (x0 + (W - w) / 2.0, y0 + (ring - h) / 2.0)
+                elif nb == 'r':
+                    cand = (x0 + W - ring + (ring - w) / 2.0,
+                            y0 + (H - h) / 2.0)
+                else:                       # 'l'
+                    cand = (x0 + (ring - w) / 2.0, y0 + (H - h) / 2.0)
+                if not _art_hits((cand[0], cand[1], w, h), segs):
+                    pl['x'], pl['y'] = cand
+                    break
+        out[it['id']] = places
+    return out
+
+
+# ============================================================================
+# Шаг 5. Сжатие раскладки — pseudocode/step-05
+# ============================================================================
+
+def _seg_orient(p, q):
+    """Ориентация отрезка: 'h', 'v', None (точка) или 'd' (диагональ)."""
+    if abs(p[1] - q[1]) < EPS:
+        return None if abs(p[0] - q[0]) < EPS else 'h'
+    if abs(p[0] - q[0]) < EPS:
+        return 'v'
+    return 'd'
+
+
+def _rects_overlap(a, b, eps=EPS):
+    """Прямоугольники пересекаются (касание — не пересечение)."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return (ax + eps < bx + bw and bx + eps < ax + aw and
+            ay + eps < by + bh and by + eps < ay + ah)
+
+
+def _seg_hits_rect(p, q, rect, eps=EPS):
+    """Отрезок пересекает внутренность прямоугольника (x, y, w, h).
+
+    Отрезки только осевые, поэтому bbox-тест точен; конец на границе
+    (точка крепления на стороне бокса) внутренность не задевает.
+    """
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x + eps, y + eps, x + w - eps, y + h - eps
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
+
+
+def grid_flow_type(fd, pos):
+    """Тип стрелки — лестница A6 по текущим c/r (как шаг 4, по прототипу).
+
+    Тип не заморожен: при сдвиге взаимное положение концов меняется, и
+    стрелка берёт каноническую форму для нового положения (пример:
+    `?10 → Task_9` после подъёма Task_9 в одну строку со шлюзом — уже
+    `rl`, а не `bl`: `bl` уводил бы вертикаль вверх внутрь бокса шлюза).
+    """
+    cs, rs = pos[fd['src']]
+    ct, rt = pos[fd['tgt']]
+    right = cs < ct
+    down = rs < rt
+    up = rs > rt
+    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
+        return 'bl'
+    if right and down:
+        return 'rt'
+    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
+        return 'rb'
+    if right and up:
+        return 'tl'
+    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
+        return 'bb'
+    if not right:
+        return 'tt'
+    return 'rl'
+
+
+def grid_waypoints(fd, t, boxes, ys, pos):
+    """Ломаная стрелки типа t (формулы A8-A9); t — из grid_flow_type.
+
+    Нулевые отрезки (совпавшие соседние точки) убираются: если последний
+    отрезок стал равен нулю — он просто исчезает.
+    """
+    src, tgt = boxes[fd['src']], boxes[fd['tgt']]
+    first = handle(src, t[0])
+    last = handle(tgt, t[1])
+    if t in ('bl', 'tl'):
+        wps = [first, (first[0], last[1]), last]
+    elif t in ('rb', 'rt'):
+        wps = [first, (last[0], first[1]), last]
+    elif t == 'bb':
+        lower = max(pos[fd['src']][1], pos[fd['tgt']][1])
+        yb = ys[lower + 1]                        # низ нижней из строк
+        wps = [first, (first[0], yb), (last[0], yb), last]
+    else:                                          # rl, tt
+        wps = [first, last]
+    out = [wps[0]]
+    for p in wps[1:]:
+        if abs(p[0] - out[-1][0]) < EPS and abs(p[1] - out[-1][1]) < EPS:
+            continue                               # нулевой отрезок
+        out.append(p)
+    return out
+
+
+def derive_grid(state):
+    """Боксы элементов и ломаные стрелок по текущей сетке (чистая функция).
+
+    Тип каждой стрелки — лестница A6 по текущим c/r (grid_flow_type); на
+    исходной раскладке он совпадает с типом шага 4.
+    """
+    xs = offsets(state['widths'])
+    ys = offsets(state['heights'])
+    boxes = {}
+    for it in state['items']:
+        ci, ri = state['pos'][it['id']]
+        cx = (xs[ci] + xs[ci + 1]) / 2.0
+        cy = (ys[ri] + ys[ri + 1]) / 2.0
+        boxes[it['id']] = (cx - it['w'] / 2.0, cy - it['h'] / 2.0,
+                           it['w'], it['h'])
+    flows = []
+    for fd in state['flow_defs']:
+        t = grid_flow_type(fd, state['pos'])
+        wps = grid_waypoints(fd, t, boxes, ys, state['pos'])
+        flows.append({
+            'id': fd['id'], 'kind': 'sequence', 'waypoints': wps,
+            'label': (wps[0][0] + VISUAL_INDENT / 2.0,
+                      wps[0][1] + VISUAL_INDENT / 2.0),
+            'name': fd['name'], 'type': t,
+        })
+    return boxes, flows
+
+
+def valid_grid(state, boxes, flows):
+    """Схема корректна: отрезки только осевые (без диагоналей), боксы
+    элементов не пересекаются, ни один отрезок не пересекает внутренность
+    бокса элемента."""
+    for fl in flows:
+        wps = fl['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            o = _seg_orient(p, q)
+            if o in (None, 'd'):
+                return False            # нулевой/диагональный отрезок
+    ids = list(boxes)
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            if _rects_overlap(boxes[ids[i]], boxes[ids[j]]):
+                return False
+    for fl in flows:
+        wps = fl['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            for box in boxes.values():
+                if _seg_hits_rect(p, q, box):
+                    return False
+    return True
+
+
+def build_state(grid, items, diagram, flows, widths, heights):
+    """Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки.
+
+    В flow_defs — входы лестницы A6: шлюз ли конец (`gw_*`) и его первая
+    исходящая связь (`first_*`, «верхняя ветка»).
+    """
+    pos = {}
+    for it in items:
+        pos[it['id']] = grid.slot(it['step'], it['branch'], it['role'])
+    req = {}
+    for it in items:
+        req[it['id']] = required_cell(it)
+    # дорожка (роль) элемента: верхняя строка её диапазона — выше сдвиг
+    # запрещён (элемент не может поменять дорожку)
+    role_top = {}
+    for it in items:
+        role_top[it['id']] = grid.row_index[(it['role'], 1)]
+    flow_defs = []
+    for fid, fl in flows.items():          # порядок XML
+        f = diagram.flows[fid]
+        src, tgt = f['source'], f['target']
+        outs_s = diagram.nodes[src]['outgoing']
+        outs_t = diagram.nodes[tgt]['outgoing']
+        flow_defs.append({
+            'id': fid, 'type': fl['type'], 'src': src, 'tgt': tgt,
+            'name': fl.get('name', ''),
+            'gw_src': 'Gateway' in src, 'gw_tgt': 'Gateway' in tgt,
+            'first_src': outs_s[0] if outs_s else None,
+            'first_tgt': outs_t[0] if outs_t else None,
+        })
+    return {
+        'items': items, 'req': req, 'flow_defs': flow_defs,
+        'widths': list(widths), 'heights': list(heights), 'pos': pos,
+        'role_top': role_top,
+    }
+
+
+def _recalc(sizes, pos, req, axis, changed):
+    """Пересчёт размеров затронутых полос (столбцов или строк) по составу."""
+    out = list(sizes)
+    idx = 0 if axis == 'h' else 1
+    for k in changed:
+        out[k] = MIN_SIZE
+    for iid, cell in pos.items():
+        if cell[idx] in changed:
+            out[cell[idx]] = max(out[cell[idx]], req[iid][idx])
+    return out
+
+
+def try_step(state, eid, axis):
+    """Пробный сдвиг элемента на одну колонку левее ('h') / строку выше ('v').
+
+    По вертикали элемент не выходит из своей дорожки (роли): выше верхней
+    строки диапазона роли — нельзя (элемент не меняет дорожку).
+    Возвращает новое состояние (с пересчитанной сеткой), если после сдвига
+    схема корректна, иначе None.
+    """
+    ci, ri = state['pos'][eid]
+    if axis == 'h':
+        if ci == 0:
+            return None
+        new_pos = (ci - 1, ri)
+        changed = (ci - 1, ci)
+    else:
+        if ri == 0 or ri - 1 < state['role_top'][eid]:
+            return None
+        new_pos = (ci, ri - 1)
+        changed = (ri - 1, ri)
+    pos = dict(state['pos'])
+    pos[eid] = new_pos
+    nxt = dict(state)
+    nxt['pos'] = pos
+    if axis == 'h':
+        nxt['widths'] = _recalc(state['widths'], pos, state['req'], 'h',
+                                changed)
+    else:
+        nxt['heights'] = _recalc(state['heights'], pos, state['req'], 'v',
+                                 changed)
+    boxes, flows = derive_grid(nxt)
+    if not valid_grid(nxt, boxes, flows):
+        return None
+    return nxt
+
+
+def _elem_at(state, ci, ri):
+    for iid, cell in state['pos'].items():
+        if cell == (ci, ri):
+            return iid
+    return None
+
+
+def _analyze(state, eid, ci, ri, axis, log, info):
+    """Анализ элемента в ячейке (ci, ri): пробные сдвиги до первой неудачи.
+
+    В журнал пишется КАЖДАЯ ячейка сканирования — и со сдвигом, и без
+    (steps = 0): по журналу строится анимация сканирования.
+    """
+    trial = state
+    steps = 0
+    while True:
+        nxt = try_step(trial, eid, axis)
+        if nxt is None:
+            break
+        trial = nxt
+        steps += 1
+    log.append({'el': eid, 'axis': axis, 'cell': (ci, ri), 'from': (ci, ri),
+                'to': trial['pos'][eid], 'steps': steps,
+                'pass': info['pass'], 'round': info['round'],
+                'state': trial if steps else None})
+    return trial, steps
+
+
+def _scan(log, ci, ri, axis, info):
+    """Пустая ячейка, которую проходит скан (без элемента) — для анимации."""
+    log.append({'el': None, 'axis': axis, 'cell': (ci, ri), 'steps': 0,
+                'pass': info['pass'], 'round': info['round']})
+
+
+def h_pass(state, log, info):
+    """Горизонтальный проход: строки сверху вниз, ячейки слева направо.
+
+    Скан в строке идёт по широким столбцам (мелкие коридоры g не
+    выделяются) от первого элемента строки до последнего; в журнал
+    попадает каждая такая ячейка — пустая (скан) и с элементом (анализ).
+    """
+    moved = 0
+    for ri in range(len(state['heights'])):
+        cols = [c for c, r in state['pos'].values() if r == ri]
+        if not cols:
+            continue                         # пустая строка — скан пропускает
+        lo, hi = min(cols), max(cols)
+        for ci in range(lo, hi + 1):
+            if state['widths'][ci] <= MIN_SIZE:
+                continue                     # мелкий столбец не выделяем
+            eid = _elem_at(state, ci, ri)
+            if eid is None:
+                _scan(log, ci, ri, 'h', info)
+                continue
+            state, steps = _analyze(state, eid, ci, ri, 'h', log, info)
+            if steps:
+                moved += 1
+    return state, moved
+
+
+def v_pass(state, log, info):
+    """Вертикальный проход: столбцы слева направо, ячейки сверху вниз.
+
+    Скан в столбце идёт по строкам от верхнего элемента столбца до
+    нижнего; мелкие строки (коридоры g) не выделяются.
+    """
+    moved = 0
+    for ci in range(len(state['widths'])):
+        rows = [r for c, r in state['pos'].values() if c == ci]
+        if not rows:
+            continue
+        lo, hi = min(rows), max(rows)
+        for ri in range(lo, hi + 1):
+            if state['heights'][ri] <= MIN_SIZE:
+                continue                     # мелкая строка не выделяется
+            eid = _elem_at(state, ci, ri)
+            if eid is None:
+                _scan(log, ci, ri, 'v', info)
+                continue
+            state, steps = _analyze(state, eid, ci, ri, 'v', log, info)
+            if steps:
+                moved += 1
+    return state, moved
+
+
+def compress(state, log=None):
+    """Сжатие: H-проходы до стабилизации, V-проходы до стабилизации, ... —
+    пока очередная пара (V + H) не даст ни одного сдвига.
+
+    Столбцы и строки не удаляются (никакой свёртки таблицы): только
+    сдвиги элементов — пустые полосы остаются коридорами g.
+    """
+    if log is None:
+        log = []
+    pass_no = 0
+    round_no = 0
+    while True:
+        round_no += 1
+        n0 = len(log)
+        while True:                        # горизонталь до стабилизации
+            pass_no += 1
+            state, ch = h_pass(state, log,
+                               {'pass': pass_no, 'round': round_no})
+            if not ch:
+                break
+        while True:                        # вертикаль до стабилизации
+            pass_no += 1
+            state, ch = v_pass(state, log,
+                               {'pass': pass_no, 'round': round_no})
+            if not ch:
+                break
+        if not any(e['steps'] for e in log[n0:]):  # пара (V + H) пустая
+            break
+    return state, log
+
+
+# ============================================================================
+# Шаг 6. Потоки сообщений и ассоциации — pseudocode/step-06
+# ============================================================================
+
+def stub_l(box):
+    """Ось левого створа элемента: x + PORT."""
+    return box[0] + PORT
+
+
+def stub_r(box):
+    """Ось правого створа элемента: x + w − PORT."""
+    return box[0] + box[2] - PORT
+
+
+def _v_clear(x, y0, y1, boxes, skip):
+    """Вертикальный отрезок x, y0..y1 не пересекает внутренности боксов."""
+    lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+    for bid, (bx, by, bw, bh) in boxes.items():
+        if bid in skip:
+            continue
+        if bx + EPS < x < bx + bw - EPS \
+                and lo < by + bh - EPS and hi > by + EPS:
+            return False
+    return True
+
+
+def _h_clear(x0, x1, y, boxes, skip):
+    """Горизонтальный отрезок y, x0..x1 не пересекает внутренности боксов."""
+    lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
+    for bid, (bx, by, bw, bh) in boxes.items():
+        if bid in skip:
+            continue
+        if by + EPS < y < by + bh - EPS \
+                and lo < bx + bw - EPS and hi > bx + EPS:
+            return False
+    return True
+
+
+def route_ports(src_id, tgt_id, boxes):
+    """Порты message flow: (xs, y_s, xt, y_t, вниз?). Створы по положению цели."""
+    sx, sy, sw, sh = boxes[src_id]
+    tx, ty, tw, th = boxes[tgt_id]
+    down = (ty + th / 2.0) > (sy + sh / 2.0) + EPS      # цель ниже
+    if down:
+        return (stub_l(boxes[src_id]), sy + sh,        # низ, слева
+                stub_l(boxes[tgt_id]), ty, True)       # верх, слева
+    return (stub_r(boxes[src_id]), sy,                 # верх, справа
+            stub_r(boxes[tgt_id]), ty + th, False)     # низ, справа
+
+
+def _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
+    """Уровень коридора Y чист: вертикали источника/цели и горизонталь
+    не пересекают внутренности боксов."""
+    return (_v_clear(xs, ys0, Y, boxes, skip)
+            and _h_clear(xs, xt, Y, boxes, skip)
+            and _v_clear(xt, Y, yt, boxes, skip))
+
+
+def _h_segments(wps, eps=EPS):
+    """Горизонтальные (коридорные) отрезки ломаной."""
+    return [s for s in zip(wps, wps[1:])
+            if abs(s[0][1] - s[1][1]) <= eps and abs(s[0][0] - s[1][0]) > eps]
+
+
+def _corridor_conflict(wps, others, eps=EPS):
+    """Коридор новой линии накладывается на коридор уже проложенной:
+    тот же уровень и перекрытие по x."""
+    mine = _h_segments(wps, eps)
+    for ow in others:
+        for a in mine:
+            for b in _h_segments(ow, eps):
+                if abs(a[0][1] - b[0][1]) > eps:
+                    continue
+                lo = max(min(a[0][0], a[1][0]), min(b[0][0], b[1][0]))
+                hi = min(max(a[0][0], a[1][0]), max(b[0][0], b[1][0]))
+                if hi - lo > eps:
+                    return True
+    return False
+
+
+def _v_overlap(x, y0, y1, others, eps=EPS):
+    """Вертикаль x, y0..y1 перекрывается с вертикалью уже проложенной линии."""
+    lo, hi = (y0, y1) if y0 <= y1 else (y1, y0)
+    for ow in others:
+        for a, b in zip(ow, ow[1:]):
+            if abs(a[0] - b[0]) > eps or abs(a[1] - b[1]) <= eps:
+                continue                      # не вертикаль
+            if abs(a[0] - x) > eps:
+                continue
+            olo, ohi = (a[1], b[1]) if a[1] <= b[1] else (b[1], a[1])
+            if min(hi, ohi) - max(lo, olo) > eps:
+                return True
+    return False
+
+
+def _nudge_verticals(wps, others, eps=EPS):
+    """Развод вертикалей: вертикаль новой линии, наложившаяся на вертикаль
+    уже проложенной, сдвигается на шаг VERT_SHIFT (2·L, как и CONFLICT_SHIFT
+    коридора) в сторону от чужой вертикали: выход — к створу цели, падение —
+    навстречу (к створу источника). Порт конца переезжает вместе с вертикалью
+    — сдвиг точки порта на приёмнике допускается.
+    """
+    if not others:
+        return wps
+    (xs, ys0), Y, (xt, yt) = wps[0], wps[1][1], wps[-1]
+    dx = VERT_SHIFT if xt > xs else -VERT_SHIFT
+    x0, x1 = xs, xt
+    if _v_overlap(xs, ys0, Y, others, eps):
+        x0 = xs + dx
+    if _v_overlap(xt, Y, yt, others, eps):
+        x1 = xt - dx
+    if (x0, x1) == (xs, xt):
+        return wps
+    return [(x0, ys0), (x0, Y), (x1, Y), (x1, yt)]
+
+
+def message_route(src_id, tgt_id, boxes, avoid=()):
+    """Трасса message flow: waypoints от створа источника к створу цели.
+
+    boxes — {id: (x, y, w, h)} габариты элементов раскладки.
+    avoid — трассы уже проложенных линий сообщений (порядок XML): если
+    коридор новой линии накладывается на коридор уже проложенной, уровень
+    коридора сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для
+    цели ниже, вверх для цели выше) — пока наложения нет.
+    """
+    xs, ys0, xt, yt, down = route_ports(src_id, tgt_id, boxes)
+    skip = (src_id, tgt_id)
+    if abs(xs - xt) < EPS:
+        return [(xt, ys0), (xt, yt)]       # отход в бок = 0: падает по прямой
+    if down:                                # цель ниже: падение сверху вниз
+        cands = {ys0 + BAND, yt - BAND}
+    else:                                   # цель выше / на уровне
+        cands = {ys0 - BAND, yt + BAND}
+    for bid, (bx, by, bw, bh) in boxes.items():
+        if bid in skip:
+            continue
+        if bx < xt < bx + bw:
+            if down and by + bh <= yt + EPS:
+                cands.add(by + bh + BAND)   # полоса под препятствием
+            elif (not down) and by >= yt - EPS:
+                cands.add(by - BAND)        # полоса над препятствием
+    for Y in sorted(cands, reverse=not down):
+        if down:
+            if Y < ys0 + BAND - EPS or Y > yt + EPS:
+                continue
+        else:
+            if Y > ys0 - BAND + EPS or Y < yt - EPS:
+                continue
+        if not _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
+            continue
+        wps = [(xs, ys0), (xs, Y), (xt, Y), (xt, yt)]
+        if not avoid or not _corridor_conflict(wps, avoid):
+            return _nudge_verticals(wps, avoid)
+        step = CONFLICT_SHIFT if down else -CONFLICT_SHIFT
+        for k in range(1, CONFLICT_TRIES + 1):
+            Y2 = Y + step * k
+            if (down and Y2 > yt + EPS) or ((not down) and Y2 < yt - EPS):
+                break
+            if not _level_clear(xs, ys0, xt, yt, Y2, boxes, skip):
+                continue
+            wps2 = [(xs, ys0), (xs, Y2), (xt, Y2), (xt, yt)]
+            if not _corridor_conflict(wps2, avoid):
+                return _nudge_verticals(wps2, avoid)
+        return _nudge_verticals(wps, avoid)
+    return [(xs, ys0), (xt, yt)]
+
+
+def route_message_flows(diagram, boxes):
+    """Все потоки сообщений диаграммы по порядку XML, с разводом наложений.
+
+    boxes — {id: (x, y, w, h)} габариты элементов раскладки; потоки, концы
+    которых не в раскладке, пропускаются. Возвращает [{'id', 'waypoints',
+    'name', 'source', 'target'}] в порядке XML (avoid — уже проложенные).
+    """
+    out = []
+    routed = []
+    for fid, mf in diagram.message_flows.items():
+        src, tgt = mf['source'], mf['target']
+        if src not in boxes or tgt not in boxes:
+            continue
+        wps = message_route(src, tgt, boxes, avoid=routed)
+        routed.append(wps)
+        out.append({'id': fid, 'waypoints': wps, 'name': mf.get('name', ''),
+                    'source': src, 'target': tgt})
+    return out
+
+
+def association_lines(diagram, boxes, places):
+    """Линии ассоциаций: [{id, p0, p1}] по порядку XML (прямая элемент—артефакт).
+
+    places — {id элемента: [{'art', 'x', 'y'}, ...]} (размещение артефактов
+    в кольцах ячеек, resolve_artifacts). Ассоциация связывает элемент
+    с артефактом; линия — от контура элемента к контуру артефакта.
+    """
+    out = []
+    for aid, a in diagram.associations.items():
+        src, tgt = a['source'], a['target']
+        if src in boxes and tgt in diagram.artifacts:
+            elem, art = src, tgt
+        elif tgt in boxes and src in diagram.artifacts:
+            elem, art = tgt, src
+        else:
+            continue
+        rect = None
+        for pl in places.get(elem, ()):
+            if pl['art']['id'] == art:
+                ad = pl['art']
+                rect = (pl['x'], pl['y'], ad['w'], ad['h'])
+                break
+        if rect is None:
+            continue
+        p0, p1 = association_route(boxes[elem], rect)
+        out.append({'id': aid, 'p0': p0, 'p1': p1,
+                    'name': a.get('name', ''), 'element': elem,
+                    'artifact': art})
+    return out
+
+
+def _box_hit_point(box, dx, dy):
+    """Точка на контуре бокса: из центра по направлению (dx, dy)."""
+    x, y, w, h = box
+    cx, cy = x + w / 2.0, y + h / 2.0
+    tx = (w / 2.0) / abs(dx) if abs(dx) > EPS else float('inf')
+    ty = (h / 2.0) / abs(dy) if abs(dy) > EPS else float('inf')
+    t = min(tx, ty)
+    return (cx + dx * t, cy + dy * t)
+
+
+def association_route(elem_box, art_rect):
+    """Ассоциация — прямая: от контура элемента к контуру артефакта."""
+    ex, ey, ew, eh = elem_box
+    ax, ay, aw, ah = art_rect
+    ecx, ecy = ex + ew / 2.0, ey + eh / 2.0
+    acx, acy = ax + aw / 2.0, ay + ah / 2.0
+    p0 = _box_hit_point(elem_box, acx - ecx, acy - ecy)
+    p1 = _box_hit_point(art_rect, ecx - acx, ecy - acy)
+    return p0, p1
+
+
+# ============================================================================
+# Шаг 7. Подписи — pseudocode/step-07, docs/step-07-labels.md
+# ============================================================================
+
+def wrap_words(words, cap):
+    """Разбить слова на строки не длиннее cap символов (слово не рвётся)."""
+    lines, cur = [], ''
+    for word in words:
+        trial = (cur + ' ' + word).strip()
+        if cur and len(trial) > cap:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def plate_size(text):
+    """Размер плашки подписи: (w, h, lines).
+
+    Ширина плашки ограничена константой LABEL_MAX_W: слова набиваются в
+    строку жадно — слово, которое «заехало» за константу (не влезло в
+    остаток строки), переносится на следующую; слово не разрывается (слово
+    длиннее константы занимает строку целиком). w — ширина самой длинной
+    строки, h — число строк · LINE_H.
+    """
+    words = text.split()
+    if not words:
+        return 0.0, 0.0, []
+    cap = int(LABEL_MAX_W / CHAR_W)
+    lines = wrap_words(words, cap)
+    w = max(len(line) for line in lines) * CHAR_W
+    h = len(lines) * LINE_H
+    return w, h, lines
+
+
+def geometry(state, diagram, grid, items):
+    """Вся геометрия раскладки шага 6 по текущей сетке (state).
+
+    Возвращает словарь: боксы элементов, линии тока (derive_grid),
+    потоки сообщений (msg6), ассоциации (msg6), артефакты в кольцах
+    (resolve_artifacts), отрезки всех линий, прямоугольники артефактов,
+    границы сетки.
+    """
+    boxes, flows = derive_grid(state)
+    flow_map = {f['id']: f for f in flows}
+    places = resolve_artifacts(grid, items, state['widths'], state['heights'],
+                               flow_map, slots=state['pos'])
+    msg_flows = route_message_flows(diagram, boxes)
+    assoc = association_lines(diagram, boxes, places)
+    segs = []
+    for f in flows:
+        wps = f['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            segs.append(('seq:' + f['id'], p, q))
+    for f in msg_flows:
+        wps = f['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            segs.append(('msg:' + f['id'], p, q))
+    for a in assoc:
+        segs.append(('assoc:' + a['id'], a['p0'], a['p1']))
+    arts = []
+    for pls in places.values():
+        for pl in pls:
+            art = pl['art']
+            arts.append((pl['x'], pl['y'], art['w'], art['h']))
+    xs = offsets(state['widths'])
+    ys = offsets(state['heights'])
+    return {'boxes': boxes, 'flows': flows, 'msg_flows': msg_flows,
+            'assoc': assoc, 'places': places, 'segs': segs, 'arts': arts,
+            'xs': xs, 'ys': ys, 'W': xs[-1], 'H': ys[-1]}
+
+
+def collect_labels(diagram, items, geo):
+    """Подписи шага: размер (plate_size), вид, текст, якорь.
+
+    Порядок: элементы (события и шлюзы — их внешние подписи-имена; порядок
+    постановки шага 3) → линии тока (XML) → потоки сообщений (XML) →
+    ассоциации (XML). Подписи задач/подпроцессов не собираются — у задач
+    в BPMN внешней подписи нет (имя — внутри фигуры).
+    """
+    out = []
+    for it in placement_order(items):
+        tag = it['tag']
+        if 'Event' not in tag and 'Gateway' not in tag:
+            continue                    # у задач внешней подписи нет
+        name = (diagram.nodes[it['id']]['name'] or '').strip()
+        if not name:
+            continue
+        w, h, lines = plate_size(name)
+        out.append({'kind': 'element', 'id': it['id'], 'text': name,
+                    'w': w, 'h': h, 'lines': lines})
+    for f in geo['flows']:
+        name = (f.get('name') or '').strip()
+        if not name:
+            continue
+        src = diagram.flows[f['id']]['source']
+        outs = diagram.nodes[src]['outgoing']
+        first = bool(outs) and outs[0] == f['id']
+        w, h, lines = plate_size(name)
+        out.append({'kind': 'flow', 'id': f['id'], 'text': name, 'w': w,
+                    'h': h, 'lines': lines, 'first': first,
+                    'waypoints': f['waypoints']})
+    for f in geo['msg_flows']:
+        name = (f.get('name') or '').strip()
+        if not name:
+            continue
+        w, h, lines = plate_size(name)
+        out.append({'kind': 'message', 'id': f['id'], 'text': name, 'w': w,
+                    'h': h, 'lines': lines, 'waypoints': f['waypoints']})
+    for a in geo['assoc']:
+        name = (a.get('name') or '').strip()
+        if not name:
+            continue
+        w, h, lines = plate_size(name)
+        out.append({'kind': 'assoc', 'id': a['id'], 'text': name, 'w': w,
+                    'h': h, 'lines': lines, 'p0': a['p0'], 'p1': a['p1']})
+    return out
+
+
+def exit_candidates(p, q, w, h):
+    """Кандидаты «рядом с выходом»: p — точка выхода, q — следующая точка.
+
+    Горизонтальный выход: подпись под линией у выхода (вправо/влево от
+    точки); запасной — над линией. Вертикальный выход: подпись сбоку от
+    линии над (вверх) или под (вниз) точкой выхода; запасной — с другой
+    стороны линии. Смещение — OFFSET.
+    """
+    out = []
+    if abs(p[1] - q[1]) < EPS:                      # горизонтальный выход
+        if q[0] > p[0]:                             # вправо
+            out.append(('exit-r-dn', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
+            out.append(('exit-r-up', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
+        else:                                       # влево
+            out.append(('exit-l-dn', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
+            out.append(('exit-l-up', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+                                      w, h)))
+    else:                                           # вертикальный выход
+        if q[1] < p[1]:                             # вверх
+            out.append(('exit-u-r', (p[0] + OFFSET, p[1] - OFFSET - h, w, h)))
+            out.append(('exit-u-l', (p[0] - OFFSET - w, p[1] - OFFSET - h,
+                                     w, h)))
+        else:                                       # вниз
+            out.append(('exit-d-r', (p[0] + OFFSET, p[1] + OFFSET, w, h)))
+            out.append(('exit-d-l', (p[0] - OFFSET - w, p[1] + OFFSET, w, h)))
+    return out
+
+
+def bend_candidates(b, w, h):
+    """Кандидаты «рядом со вторым waypoint» (первый изгиб стрелки).
+
+    Четыре угла вокруг точки изгиба b: вниз-вправо (внутрь угла), вниз-
+    влево, вверх-вправо, вверх-влево — по OFFSET от точки.
+    """
+    return [('bend-rd', (b[0] + OFFSET, b[1] + OFFSET, w, h)),
+            ('bend-ld', (b[0] - OFFSET - w, b[1] + OFFSET, w, h)),
+            ('bend-ru', (b[0] + OFFSET, b[1] - OFFSET - h, w, h)),
+            ('bend-lu', (b[0] - OFFSET - w, b[1] - OFFSET - h, w, h))]
+
+
+def msg_candidates(wps, w, h):
+    """Кандидаты подписи сообщения: у маркера стрелки, затем вдоль линии."""
+    out = []
+    p, q = wps[-1], wps[-2]                        # последний отрезок — падение
+    down = p[1] > q[1]
+    ty = p[1] - OFFSET - h if down else p[1] + OFFSET
+    out.append(('arrow-r', (p[0] + OFFSET, ty, w, h)))
+    out.append(('arrow-l', (p[0] - OFFSET - w, ty, w, h)))
+    mx, my = (p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0
+    out.append(('mid-last-r', (mx + OFFSET, my - h / 2.0, w, h)))
+    out.append(('mid-last-l', (mx - OFFSET - w, my - h / 2.0, w, h)))
+    for a, b in zip(wps, wps[1:]):                 # середина коридора
+        if abs(a[1] - b[1]) < EPS and abs(a[0] - b[0]) > EPS:
+            mx = (a[0] + b[0]) / 2.0
+            out.append(('mid-h-dn', (mx - w / 2.0, a[1] + OFFSET, w, h)))
+            out.append(('mid-h-up', (mx - w / 2.0, a[1] - OFFSET - h, w, h)))
+    return out
+
+
+def assoc_candidates(p0, p1, w, h):
+    """Кандидаты подписи ассоциации: середина прямой, сбоку от линии."""
+    mx, my = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0
+    out = [('mid-r', (mx + OFFSET, my - h / 2.0, w, h)),
+           ('mid-l', (mx - OFFSET - w, my - h / 2.0, w, h)),
+           ('mid-dn', (mx - w / 2.0, my + OFFSET, w, h)),
+           ('mid-up', (mx - w / 2.0, my - OFFSET - h, w, h))]
+    return out
+
+
+def candidates(lab, geo):
+    """Кандидаты места подписи (по виду) — список (имя, прямоугольник).
+
+    Подпись элемента (событие, шлюз) — рядом с формой: снизу по центру,
+    сверху, справа, слева (первая свободная сторона); зазор OFFSET.
+    """
+    kind = lab['kind']
+    w, h = lab['w'], lab['h']
+    if kind == 'element':
+        bx = geo['boxes'][lab['id']]
+        cx = bx[0] + bx[2] / 2.0
+        cy = bx[1] + bx[3] / 2.0
+        return [('bottom', (cx - w / 2.0, bx[1] + bx[3] + OFFSET, w, h)),
+                ('top', (cx - w / 2.0, bx[1] - OFFSET - h, w, h)),
+                ('right', (bx[0] + bx[2] + OFFSET, cy - h / 2.0, w, h)),
+                ('left', (bx[0] - OFFSET - w, cy - h / 2.0, w, h))]
+    if kind == 'flow':
+        wps = lab['waypoints']
+        if lab['first'] or len(wps) == 2:           # без изгиба — как первая
+            return exit_candidates(wps[0], wps[1], w, h)
+        return bend_candidates(wps[1], w, h)
+    if kind == 'message':
+        return msg_candidates(lab['waypoints'], w, h)
+    return assoc_candidates(lab['p0'], lab['p1'], w, h)
+
+
+def _cell_of(state, x, y):
+    """Ячейка сетки (столбец, строка), в которую попадает точка (x, y)."""
+    xs = offsets(state['widths'])
+    ys = offsets(state['heights'])
+    ci = len(state['widths']) - 1
+    for i in range(len(state['widths'])):
+        if xs[i] <= x < xs[i + 1]:
+            ci = i
+            break
+    ri = len(state['heights']) - 1
+    for i in range(len(state['heights'])):
+        if ys[i] <= y < ys[i + 1]:
+            ri = i
+            break
+    return ci, ri
+
+
+def _valid(rect, geo, placed):
+    """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи; в сетке."""
+    x, y, w, h = rect
+    if x < -EPS or y < -EPS or x + w > geo['W'] + EPS or y + h > geo['H'] + EPS:
+        return False, 'outside'
+    for name, p, q in geo['segs']:
+        if _seg_hits_rect(p, q, rect):
+            return False, 'line:' + name
+    for bid, b in geo['boxes'].items():
+        if _rects_overlap(rect, b):
+            return False, 'box:' + bid
+    for a in geo['arts']:
+        if _rects_overlap(rect, a):
+            return False, 'art'
+    for pid, pr in placed.items():
+        if _rects_overlap(rect, pr):
+            return False, 'label:' + pid
+    return True, 'ok'
+
+
+def place_labels(state, diagram, grid, items):
+    """Подписи шага 7: цикл до стабилизации (пересчёт сетки при росте ячеек).
+
+    Проход: геометрия заново → подписи по порядку → для каждой перебор
+    кандидатов: невалидный (пересекает линии/боксы/артефакты/подписи или
+    вне сетки) пропускается; у первого валидного проверяется ячейка —
+    если она меньше подписи (столбец уже ширины или строка ниже высоты),
+    в столбец и строку добавляется недостающее (ширина столбца := ширина
+    подписи, высота строки := высота подписи), проход начинается заново с
+    пересчётом геометрии; иначе кандидат принят.
+
+    Возвращает (state, labels, log):
+      * state — итоговая сетка (widths/heights с учётом роста);
+      * labels — итоговые подписи: {kind, id, text, w, h, lines, rect,
+        place, cell} (rect — (x, y, w, h) в координатах сетки);
+      * log — {'passes': [{'placed': [...], 'grow': {...} | None}, ...],
+        'grows': число ростов} — проходы размещения (для анимации).
+    """
+    state = dict(state)
+    passes = []
+    grows = 0
+    for _pass_no in range(MAX_PASSES):
+        geo = geometry(state, diagram, grid, items)
+        labels = collect_labels(diagram, items, geo)
+        placed = {}
+        records = []
+        grow = None
+        for lab in labels:
+            chosen = None
+            for name, rect in candidates(lab, geo):
+                ok, _why = _valid(rect, geo, placed)
+                if not ok:
+                    continue               # занято — пробуем следующий
+                cx = rect[0] + rect[2] / 2.0
+                cy = rect[1] + rect[3] / 2.0
+                ci, ri = _cell_of(state, cx, cy)
+                cw = state['widths'][ci]
+                ch = state['heights'][ri]
+                if lab['w'] > cw + EPS or lab['h'] > ch + EPS:
+                    grow = {'id': lab['id'], 'kind': lab['kind'],
+                            'text': lab['text'], 'place': name,
+                            'cell': (ci, ri), 'from': (cw, ch),
+                            'to': (max(cw, lab['w']), max(ch, lab['h']))}
+                    break
+                chosen = (name, rect, (ci, ri))
+                break
+            if grow is not None:
+                break
+            if chosen is None:
+                raise ValueError('labels: no place for %s %r'
+                                 % (lab['id'], lab['text']))
+            name, rect, cell = chosen
+            placed[lab['id']] = rect
+            records.append({'kind': lab['kind'], 'id': lab['id'],
+                            'text': lab['text'], 'w': lab['w'], 'h': lab['h'],
+                            'lines': lab['lines'], 'rect': rect,
+                            'place': name, 'cell': cell})
+        passes.append({'placed': records, 'grow': grow})
+        if grow is None:
+            return state, records, {'passes': passes, 'grows': grows}
+        ci, ri = grow['cell']              # освободить место: столбец и строка
+        state = dict(state)
+        wl = list(state['widths'])
+        hl = list(state['heights'])
+        wl[ci] = grow['to'][0]
+        hl[ri] = grow['to'][1]
+        state['widths'] = wl
+        state['heights'] = hl
+        grows += 1
+    raise ValueError('labels: no stabilization in %d passes' % MAX_PASSES)
+
+
+# ============================================================================
+# Шаг 8. Полосные сжатия — pseudocode/step-08
+# ============================================================================
+
+def flow_type_geo(fd, boxes):
+    """A6 по чистым координатам: right/down/up — по центрам боксов.
+
+    Та же лестница, что шаг 5 (grid_flow_type), но c/r-номера сетки
+    заменены сравнением координат.
+    """
+    bs, bt = boxes[fd['src']], boxes[fd['tgt']]
+    cx_s, cx_t = bs[0] + bs[2] / 2.0, bt[0] + bt[2] / 2.0
+    cy_s, cy_t = bs[1] + bs[3] / 2.0, bt[1] + bt[3] / 2.0
+    right = cx_s < cx_t
+    down = cy_s < cy_t
+    up = cy_s > cy_t
+    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
+        return 'bl'
+    if right and down:
+        return 'rt'
+    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
+        return 'rb'
+    if right and up:
+        return 'tl'
+    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
+        return 'bb'
+    if not right:
+        return 'tt'
+    return 'rl'
+
+
+def waypoints_geo(fd, t, boxes):
+    """Ломаная типа t по боксам (формулы A8–A9); нулевые отрезки убираются.
+
+    bb в примере не встречается; в чистой геометрии y_bb — низ нижнего из
+    концов плюс запас резерва ячейки (LINE_BAND + ARTIFACT_RING = 18).
+    """
+    src, tgt = boxes[fd['src']], boxes[fd['tgt']]
+    first = handle(src, t[0])
+    last = handle(tgt, t[1])
+    if t in ('bl', 'tl'):
+        wps = [first, (first[0], last[1]), last]
+    elif t in ('rb', 'rt'):
+        wps = [first, (last[0], first[1]), last]
+    elif t == 'bb':
+        yb = max(src[1] + src[3], tgt[1] + tgt[3]) \
+            + LINE_BAND + ARTIFACT_RING
+        wps = [first, (first[0], yb), (last[0], yb), last]
+    else:
+        wps = [first, last]
+    out = [wps[0]]
+    for p in wps[1:]:
+        if abs(p[0] - out[-1][0]) < EPS_SEG \
+                and abs(p[1] - out[-1][1]) < EPS_SEG:
+            continue
+        out.append(p)
+    return out
+
+
+def derive_geo(fds, boxes):
+    """Линии тока по чистым координатам: [{id, kind, waypoints, name, type}].
+
+    fds — flow_defs состояния шага 5 (порядок XML; входы лестницы gw_*/first_*).
+    """
+    out = []
+    for fd in fds:
+        t = flow_type_geo(fd, boxes)
+        out.append({'id': fd['id'], 'kind': 'sequence',
+                    'waypoints': waypoints_geo(fd, t, boxes),
+                    'name': fd.get('name', ''), 'type': t})
+    return out
+
+
+def rect_seg_dist(rect, p, q):
+    """Расстояние между прямоугольником (x, y, w, h) и осевым отрезком p–q."""
+    x, y, w, h = rect
+    x0, y0, x1, y1 = x, y, x + w, y + h
+    sx0, sx1 = min(p[0], q[0]), max(p[0], q[0])
+    sy0, sy1 = min(p[1], q[1]), max(p[1], q[1])
+    dx = max(x0 - sx1, sx0 - x1, 0.0)
+    dy = max(y0 - sy1, sy0 - y1, 0.0)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def rect_dist(a, b):
+    """Расстояние между прямоугольниками (0 — пересекаются или касаются)."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    dx = max(bx - (ax + aw), ax - (bx + bw), 0.0)
+    dy = max(by - (ay + ah), ay - (by + bh), 0.0)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def artifact_offsets(places, boxes):
+    """Смещения габаритов артефактов относительно своего элемента.
+
+    places — {id элемента: [{'art', 'x', 'y'}]} (раскладка шагов 6–7);
+    boxes — боксы входной раскладки. Возвращает [(host, (dx, dy, w, h))] —
+    габарит артефакта (форма + подпись) едет вместе с элементом.
+    """
+    out = []
+    for host, pls in places.items():
+        b = boxes[host]
+        for pl in pls:
+            art = pl['art']
+            out.append((host, (pl['x'] - b[0], pl['y'] - b[1],
+                               art['w'], art['h'])))
+    return out
+
+
+def art_rects(arts, boxes):
+    """Габариты артефактов при данных боксах: [(host, (x, y, w, h))]."""
+    out = []
+    for host, (dx, dy, w, h) in arts:
+        b = boxes[host]
+        out.append((host, (b[0] + dx, b[1] + dy, w, h)))
+    return out
+
+
+def valid_geo(fds, boxes, flows, arts=(), space=SPACE):
+    """Геометрия корректна (как шаг 5, плюс минимальные расстояния).
+
+    * отрезки ломаных только осевые и не короче EPS_SEG;
+    * боксы элементов попарно не пересекаются;
+    * ни один отрезок не пересекает внутренность бокса — и подходит к
+      чужому (не своему концу) боксу не ближе space;
+    * габариты артефактов (форма + подпись) — тоже объекты: отрезок не
+      пересекает и не подходит ближе space, чужой бокс — тоже.
+    arts — [(host_id, (x, y, w, h)), ...]; возвращает None или причину.
+    """
+    own = {fd['id']: (fd['src'], fd['tgt']) for fd in fds}
+    for fl in flows:
+        wps = fl['waypoints']
+        if len(wps) < 2:
+            return 'degenerate ' + fl['id']
+        for p, q in zip(wps, wps[1:]):
+            if _seg_orient(p, q) in (None, 'd') \
+                    or abs(p[0] - q[0]) + abs(p[1] - q[1]) < EPS_SEG:
+                return 'segment ' + fl['id']
+    ids = list(boxes)
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            if _rects_overlap(boxes[ids[i]], boxes[ids[j]]):
+                return 'boxes %s %s' % (ids[i], ids[j])
+    for fl in flows:
+        src, tgt = own.get(fl['id'], (None, None))
+        wps = fl['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            for bid, box in boxes.items():
+                if _seg_hits_rect(p, q, box):
+                    return 'segment %s x %s' % (fl['id'], bid)
+                if bid != src and bid != tgt \
+                        and rect_seg_dist(box, p, q) < space - EPS:
+                    return 'clearance %s x %s' % (fl['id'], bid)
+            for host, rect in arts:
+                if _seg_hits_rect(p, q, rect) \
+                        or rect_seg_dist(rect, p, q) < space - EPS:
+                    return 'artifact %s x %s' % (fl['id'], host)
+    for bid, box in boxes.items():
+        for host, rect in arts:
+            if host == bid:
+                continue
+            if _rects_overlap(box, rect) \
+                    or rect_dist(box, rect) < space - EPS:
+                return 'artifact-box %s x %s' % (host, bid)
+    return None
+
+
+def min_gap(boxes, axis):
+    """Минимальный зазор между соседними элементами по оси (0 — X, 1 — Y).
+
+    Соседние — элементы с перекрытием проекций на другую ось; зазор —
+    расстояние между обращёнными сторонами. Это «минимальное расстояние»
+    схемы: сдвиг полосы не делает зазор меньше него.
+    """
+    best = None
+    ids = list(boxes)
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a, b = boxes[ids[i]], boxes[ids[j]]
+            if axis == 0:       # X: перекрытие по Y
+                if a[1] + EPS < b[1] + b[3] and b[1] + EPS < a[1] + a[3]:
+                    g = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
+                    if g > EPS:
+                        best = g if best is None else min(best, g)
+            else:               # Y: перекрытие по X
+                if a[0] + EPS < b[0] + b[2] and b[0] + EPS < a[0] + a[2]:
+                    g = max(a[1], b[1]) - min(a[1] + a[3], b[1] + b[3])
+                    if g > EPS:
+                        best = g if best is None else min(best, g)
+    return best
+
+
+def capture(state, items):
+    """Захват полос по сеточным идентификаторам — единственное место, где
+    используется сетка: столбец и строка слота элемента (state['pos']).
+
+    Возвращает ({столбец: [id, ...]}, {строка: [id, ...]}).
+    """
+    cols, rows = {}, {}
+    for it in items:
+        ci, ri = state['pos'][it['id']]
+        cols.setdefault(ci, []).append(it['id'])
+        rows.setdefault(ri, []).append(it['id'])
+    return cols, rows
+
+
+def shift_limit(boxes, ids, axis, md, space=SPACE):
+    """Предел сдвига полосы влево ('h') / вверх ('v') по элементам.
+
+    Минимальный зазор между элементом полосы и соседним статичным элементом
+    (перекрытие проекций на другую ось) минус минимальное расстояние схемы
+    md минус константа SPACE (пространство, остающееся между элементами);
+    плюс расстояние до границы 0 (крайняя полоса встаёт в 0). Если
+    предел ≤ 0 — полоса не двигается.
+    """
+    lim = min(boxes[i][axis] for i in ids)          # до границы 0
+    for m in ids:
+        bm = boxes[m]
+        for s, bs in boxes.items():
+            if s in ids:
+                continue
+            if axis == 0:
+                if bm[1] + EPS < bs[1] + bs[3] and bs[1] + EPS < bm[1] + bm[3]:
+                    if bs[0] + bs[2] <= bm[0] + EPS:
+                        lim = min(lim, bm[0] - (bs[0] + bs[2]) - md - space)
+            else:
+                if bm[0] + EPS < bs[0] + bs[2] and bs[0] + EPS < bm[0] + bm[2]:
+                    if bs[1] + bs[3] <= bm[1] + EPS:
+                        lim = min(lim, bm[1] - (bs[1] + bs[3]) - md - space)
+    return max(lim, 0.0)
+
+
+def _shift_boxes(boxes, ids, axis, delta):
+    """Новые боксы: полоса сдвинута на delta по оси (< 0 — влево/вверх)."""
+    out = {k: list(v) for k, v in boxes.items()}
+    for i in ids:
+        out[i][axis] += delta
+    return out
+
+
+def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE):
+    """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
+
+    Сначала проверяется сам предел; если он ломает геометрию — деление
+    пополам. Возвращает (delta, причина отказа у границы | None).
+    """
+    nb = _shift_boxes(boxes, ids, axis, -lim)
+    if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
+                 space) is None:
+        return lim, None
+    lo, hi = 0.0, lim
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        nb = _shift_boxes(boxes, ids, axis, -mid)
+        if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
+                     space) is None:
+            lo = mid
+        else:
+            hi = mid
+    nb = _shift_boxes(boxes, ids, axis, -(lo + 1e-4))
+    return lo, valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
+                         space)
+
+
+def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
+            max_rounds=MAX_ROUNDS):
+    """Полосное сжатие раскладки.
+
+    Горизонтальный проход: столбцы по очереди слева направо, полоса
+    сдвигается влево; повторять до стабилизации. Вертикальный: строки
+    сверху вниз, полоса сдвигается вверх; до стабилизации. Внешний цикл —
+    пока пара проходов даёт сдвиги.
+
+    boxes — {id: [x, y, w, h]} (чистые координаты входной раскладки);
+    cols, rows — полосы (capture); md_x, md_y — минимальные расстояния
+    схемы (min_gap по входной раскладке); arts — габариты артефактов
+    относительно своих элементов (artifact_offsets); space — константа
+    SPACE (запас пространства между объектами).
+
+    Возвращает (boxes, log): log — [{'axis' ('h'|'v'), 'band', 'ids',
+    'delta', 'why', 'boxes'}] — 'boxes' после сдвига (для анимации).
+    """
+    boxes = {k: list(v) for k, v in boxes.items()}
+    log = []
+    rnd = 0
+    while rnd < max_rounds:
+        rnd += 1
+        n0 = len(log)
+        while True:                            # горизонталь: слева направо
+            moved = 0
+            for k in sorted(cols):
+                ids = cols[k]
+                lim = shift_limit(boxes, ids, 0, md_x, space)
+                if lim <= EPS:
+                    continue
+                d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space)
+                if d <= EPS:
+                    continue
+                boxes = _shift_boxes(boxes, ids, 0, -d)
+                moved += 1
+                log.append({'axis': 'h', 'band': k, 'ids': list(ids),
+                            'delta': d, 'why': why, 'boxes': boxes})
+            if not moved:
+                break
+        while True:                            # вертикаль: сверху вниз
+            moved = 0
+            for k in sorted(rows):
+                ids = rows[k]
+                lim = shift_limit(boxes, ids, 1, md_y, space)
+                if lim <= EPS:
+                    continue
+                d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space)
+                if d <= EPS:
+                    continue
+                boxes = _shift_boxes(boxes, ids, 1, -d)
+                moved += 1
+                log.append({'axis': 'v', 'band': k, 'ids': list(ids),
+                            'delta': d, 'why': why, 'boxes': boxes})
+            if not moved:
+                break
+        if len(log) == n0:
+            break
+    return boxes, log
+
+
+def move_artifacts(places, boxes0, boxes):
+    """Артефакты едут со своим элементом: смещение = смещению элемента."""
+    out = {}
+    for host, pls in places.items():
+        dx = boxes[host][0] - boxes0[host][0]
+        dy = boxes[host][1] - boxes0[host][1]
+        out[host] = [{'art': pl['art'], 'x': pl['x'] + dx, 'y': pl['y'] + dy}
+                     for pl in pls]
+    return out
+
+
+def label_geo(boxes, flows, msg_flows, assoc, places):
+    """Геометрия для подписей шага 7 по чистым координатам: тот же словарь,
+    что geometry, но без сетки."""
+    segs = []
+    for f in flows:
+        for p, q in zip(f['waypoints'], f['waypoints'][1:]):
+            segs.append(('seq:' + f['id'], p, q))
+    for f in msg_flows:
+        for p, q in zip(f['waypoints'], f['waypoints'][1:]):
+            segs.append(('msg:' + f['id'], p, q))
+    for a in assoc:
+        segs.append(('assoc:' + a['id'], a['p0'], a['p1']))
+    arts = [(pl['x'], pl['y'], pl['art']['w'], pl['art']['h'])
+            for pls in places.values() for pl in pls]
+    W = max([b[0] + b[2] for b in boxes.values()]
+            + [a[0] + a[2] for a in arts])
+    H = max([b[1] + b[3] for b in boxes.values()]
+            + [a[1] + a[3] for a in arts])
+    return {'boxes': boxes, 'flows': flows, 'msg_flows': msg_flows,
+            'assoc': assoc, 'places': places, 'segs': segs, 'arts': arts,
+            'W': W, 'H': H}
+
+
+def place_labels_geo(diagram, items, geo):
+    """Подписи на чистой геометрии: те же сбор и кандидаты шага 7
+    (collect_labels, candidates), без роста ячеек — сетки уже нет;
+    берётся первый валидный кандидат.
+
+    Возвращает [{kind, id, text, w, h, lines, rect, place}] — как labels7.
+    """
+    placed = {}
+    out = []
+    for lab in collect_labels(diagram, items, geo):
+        chosen = None
+        for name, rect in candidates(lab, geo):
+            ok, _why = _valid(rect, geo, placed)
+            if ok:
+                chosen = (name, rect)
+                break
+        if chosen is None:
+            raise ValueError('labels: no place for %s %r'
+                             % (lab['id'], lab['text']))
+        placed[lab['id']] = chosen[1]
+        out.append({'kind': lab['kind'], 'id': lab['id'],
+                    'text': lab['text'], 'w': lab['w'], 'h': lab['h'],
+                    'lines': lab['lines'], 'rect': chosen[1],
+                    'place': chosen[0]})
+    return out
+
+
+def geometry_geo(diagram, items, fds, boxes, places0, boxes0):
+    """Полная геометрия раскладки по чистым координатам (для DI-слоя):
+
+    линии тока (derive_geo), артефакты (едут со своим элементом),
+    потоки сообщений и ассоциации (шаг 6), подписи (заново, как шаг 7).
+    """
+    bt = {k: tuple(v) for k, v in boxes.items()}
+    flows = derive_geo(fds, boxes)
+    places = move_artifacts(places0, boxes0, boxes)
+    msg = route_message_flows(diagram, bt)
+    assoc = association_lines(diagram, bt, places)
+    geo = label_geo(bt, flows, msg, assoc, places)
+    labels = place_labels_geo(diagram, items, geo)
+    return {'boxes': bt, 'flows': flows, 'msg_flows': msg,
+            'assoc': assoc, 'places': places, 'labels': labels}
+
+
+# ============================================================================
+# Конвейер раскладки: шаги 1–8 → геометрия финала
+# ============================================================================
+
+def layout_geometry(diagram):
+    """Полная раскладка схемы (шаги 1–8): возвращает (geom, items).
+
+    geom — {'boxes', 'flows', 'msg_flows', 'assoc', 'places', 'labels'}:
+    боксы элементов, линии тока, потоки сообщений, ассоциации, артефакты
+    (в кольцах ячеек) и подписи (плашки) финальной раскладки.
+    """
+    grid, items = build_network(diagram)
+    widths, heights = list(grid.widths), list(grid.heights)
+    for item in placement_order(items):            # шаг 3: элементы в сеть
+        widths, heights = place(grid, item, widths, heights)
+    flows = route_sequence_flows(diagram, grid, items, widths, heights)  # 4
+    state0 = build_state(grid, items, diagram, flows, widths, heights)
+    state_c, _log5 = compress(state0)              # шаг 5: сжатие сетки
+    state_f, _labs, _log7 = place_labels(state_c, diagram, grid, items)  # 7
+
+    boxes0, _flows = derive_grid(state_f)          # шаг 8: чистые координаты
+    boxes0 = {k: list(v) for k, v in boxes0.items()}
+    fds = state_f['flow_defs']
+    cols, rows = capture(state_f, items)
+    md_x = min_gap(boxes0, 0)
+    md_y = min_gap(boxes0, 1)
+    places0 = geometry(state_f, diagram, grid, items)['places']
+    arts = artifact_offsets(places0, boxes0)
+    boxes_f, _log8 = compact(fds, boxes0, cols, rows, md_x, md_y, arts)
+    geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0)
+    return geom, items
+
+
+def _rect_dict(rect):
+    """Прямоугольник (x, y, w, h) → словарь DI-геометрии."""
+    return {'x': rect[0], 'y': rect[1], 'w': rect[2], 'h': rect[3]}
+
+
+def pool_shapes(diagram, items, geom):
+    """Пул (Participant) и дорожки — рамка вокруг финальной раскладки.
+
+    Пул и дорожки — отдельная тема (в шаги 1–8 не входит; TODO —
+    полноценный шаг «пул и дорожки»). Здесь простая рамка:
+      * дорожка роли — вертикальный диапазон её элементов (боксы и их
+        артефакты); граница соседних дорожек — середина зазора между
+        диапазонами (при перекрытии — середина перекрытия);
+      * пул — габарит всего содержимого плюс шапка POOL_HEADER слева
+        (полоса имени участника, как в исходных схемах).
+    Возвращает {'laneSet': {...}, lane_id: {...}} — ключ 'laneSet'
+    соответствует фигуре Participant в DI-слое (generate_di_layer_xml).
+    """
+    if not diagram.lanes:
+        return {}
+    roles = {}
+    for it in items:
+        b = geom['boxes'][it['id']]
+        band = roles.setdefault(it['role'], [b[1], b[1] + b[3]])
+        band[0] = min(band[0], b[1])
+        band[1] = max(band[1], b[1] + b[3])
+        for pl in geom['places'].get(it['id'], ()):
+            art = pl['art']
+            band[0] = min(band[0], pl['y'])
+            band[1] = max(band[1], pl['y'] + art['h'])
+    xs0, ys0, xs1, ys1 = 1e18, 1e18, -1e18, -1e18
+    for b in geom['boxes'].values():
+        xs0, ys0 = min(xs0, b[0]), min(ys0, b[1])
+        xs1, ys1 = max(xs1, b[0] + b[2]), max(ys1, b[1] + b[3])
+    for pls in geom['places'].values():
+        for pl in pls:
+            art = pl['art']
+            xs0, ys0 = min(xs0, pl['x']), min(ys0, pl['y'])
+            xs1 = max(xs1, pl['x'] + art['w'])
+            ys1 = max(ys1, pl['y'] + art['h'])
+    for lab in geom['labels']:
+        r = lab['rect']
+        xs0, ys0 = min(xs0, r[0]), min(ys0, r[1])
+        xs1, ys1 = max(xs1, r[0] + r[2]), max(ys1, r[1] + r[3])
+    n = len(diagram.lanes)
+    bands = []
+    for k in range(1, n + 1):
+        if k in roles:
+            bands.append(list(roles[k]))
+        else:                     # пустая дорожка — нулевой высоты
+            bands.append([bands[-1][1] if bands else ys0] * 2)
+    bounds = [ys0]
+    for k in range(n - 1):
+        bounds.append((bands[k][1] + bands[k + 1][0]) / 2.0)
+    bounds.append(ys1)
+    out = {'laneSet': {'x': xs0 - POOL_HEADER, 'y': ys0,
+                       'w': (xs1 - xs0) + POOL_HEADER, 'h': ys1 - ys0}}
+    for k, lane in enumerate(diagram.lanes):
+        out[lane['id']] = {'x': xs0, 'y': bounds[k],
+                           'w': xs1 - xs0, 'h': bounds[k + 1] - bounds[k]}
+    return out
+
+
+def _descendants(diagram, sp_id):
+    """Все элементы-потомки подпроцесса (включая вложенные подпроцессы)."""
+    out = set()
+    for nid, node in diagram.nodes.items():
+        p = node['parent']
+        while p is not None:
+            if p == sp_id:
+                out.add(nid)
+                break
+            p = diagram.nodes[p]['parent']
+    return out
+
+
+def shift_subprocess_internals(diagram, geom, shapes, edges):
+    """Внутренности подпроцессов: жёсткий перенос вместе с подпроцессом.
+
+    Подпроцесс — один элемент раскладки (шаг 3; рекурсивная раскладка его
+    структуры — TODO 2), поэтому его внутренняя геометрия не
+    пересчитывается, а переносится целиком: дельта = сдвиг бокса
+    подпроцесса относительно исходного DI. Переносятся фигуры потомков
+    (с их подписями), артефакты привязанных к ним ассоциаций и рёбра
+    связей внутри подпроцесса (waypoints и подписи).
+    """
+    boxes = geom['boxes']
+    for eid, node in diagram.nodes.items():
+        if node['tag'] != 'subProcess' or node['parent'] is not None:
+            continue
+        if eid not in boxes:
+            continue
+        old = diagram.di_shapes.get(eid)
+        if old is None:
+            continue
+        dx = boxes[eid][0] - old['x']
+        dy = boxes[eid][1] - old['y']
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            continue
+        inner = _descendants(diagram, eid)
+        arts = set()
+        for a in diagram.associations.values():
+            if a['source'] in inner and a['target'] in diagram.artifacts:
+                arts.add(a['target'])
+            elif a['target'] in inner and a['source'] in diagram.artifacts:
+                arts.add(a['source'])
+        for sid in inner | arts:
+            sh = diagram.di_shapes.get(sid)
+            if sh is None:
+                continue
+            shapes[sid] = {'x': sh['x'] + dx, 'y': sh['y'] + dy,
+                           'w': sh['w'], 'h': sh['h']}
+            if sh.get('label_w') is not None:
+                shapes[sid]['label'] = {
+                    'x': sh['label_x'] + dx, 'y': sh['label_y'] + dy,
+                    'w': sh['label_w'], 'h': sh['label_h']}
+
+        def _shift_edge(ref):
+            old_edge = diagram.di_edges.get(ref)
+            if old_edge is None:
+                return
+            data = {'waypoints': [(x + dx, y + dy)
+                                  for x, y in old_edge['waypoints']]}
+            old_lb = old_edge.get('label')
+            if old_lb:
+                data['label'] = {'x': old_lb['x'] + dx,
+                                 'y': old_lb['y'] + dy,
+                                 'w': old_lb['w'], 'h': old_lb['h']}
+            edges[ref] = data
+
+        moved = inner | arts
+        for fid, f in diagram.flows.items():
+            if fid not in edges and (f['source'] in moved
+                                     or f['target'] in moved):
+                _shift_edge(fid)
+        for aid, a in diagram.associations.items():
+            if a['source'] in moved or a['target'] in moved:
+                _shift_edge(aid)
+        for mid, mf in diagram.message_flows.items():
+            if mf['source'] in moved or mf['target'] in moved:
+                _shift_edge(mid)
+
+
+def build_di_layer(diagram, geom, items):
+    """DI-словарь по финальной геометрии: {'shapes': {...}, 'edges': {...}}.
+
+    shapes — фигуры: элементы (боксы), подписи событий и шлюзов, артефакты
+    (форма и подпись), пул и дорожки; edges — рёбра: линии тока, потоки
+    сообщений, ассоциации и их подписи.
+    """
+    shapes = {}
+    edges = {}
+    for eid, b in geom['boxes'].items():
+        shapes[eid] = {'x': b[0], 'y': b[1], 'w': b[2], 'h': b[3]}
+    for lab in geom['labels']:
+        if lab['kind'] == 'element':
+            shapes[lab['id']]['label'] = _rect_dict(lab['rect'])
+    for host, pls in geom['places'].items():
+        for pl in pls:
+            art = pl['art']
+            sh = art['shape']
+            shapes[art['id']] = {
+                'x': pl['x'] + sh['dx'], 'y': pl['y'] + sh['dy'],
+                'w': sh['w'], 'h': sh['h']}
+            lb = art.get('label')
+            if lb:
+                shapes[art['id']]['label'] = {
+                    'x': pl['x'] + lb['dx'], 'y': pl['y'] + lb['dy'],
+                    'w': lb['w'], 'h': lb['h']}
+    shapes.update(pool_shapes(diagram, items, geom))
+    for f in geom['flows']:
+        edges[f['id']] = {'waypoints': f['waypoints']}
+    for f in geom['msg_flows']:
+        edges[f['id']] = {'waypoints': f['waypoints']}
+    for a in geom['assoc']:
+        edges[a['id']] = {'waypoints': [a['p0'], a['p1']]}
+    for lab in geom['labels']:
+        if lab['kind'] in ('flow', 'message', 'assoc'):
+            edges[lab['id']]['label'] = _rect_dict(lab['rect'])
+    shift_subprocess_internals(diagram, geom, shapes, edges)
+    return {'shapes': shapes, 'edges': edges}
+
+
+# ============================================================================
+# Автоматическая раскладка: XML → DI-словарь
+# ============================================================================
+
+class BpmnLayoutGenerator:
+    """Автоматическая раскладка BPMN-схемы: шаги 1–8 (см. readme.md).
+
+    generate_di_layer(xml_text) → DI-словарь {'shapes', 'edges'} для
+    BpmnXmlManager.generate_di_layer_xml.
+    """
+
+    def generate_di_layer(self, xml_text):
+        diagram = Diagram(xml_text=xml_text)
+        geom, items = layout_geometry(diagram)
+        return build_di_layer(diagram, geom, items)
+
+
+# ============================================================================
+# Запись DI-слоя: переписать геометрию фигур и рёбер в XML
+# ============================================================================
+
+def _num(value):
+    """Число для XML: до 2 знаков, без хвостовых нулей."""
+    return ('%.2f' % value).rstrip('0').rstrip('.')
 
 
 class BpmnXmlManager:
-  def __init__(self, input_xml_path='diagram.bpmn'):
-    self.namespaces = {
-      'bpmn': 'http://www.omg.org/spec/BPMN/20100524/MODEL',
-      'bpmndi': 'http://www.omg.org/spec/BPMN/20100524/DI',
-      'dc': 'http://www.omg.org/spec/DD/20100524/DC',
-      'di': 'http://www.omg.org/spec/DD/20100524/DI'}
-    self.root_tag_name = 'bpmn:process'
-    self.input_xml_path = input_xml_path
-    self.input_xml = None
-    self.root = None
-    self.sizes_dict = {}
-
-    if self.input_xml_path:
-      try:
-        with open(self.input_xml_path, 'r') as file:
-          self.input_xml = file.read()
-      except FileNotFoundError:
-        pass
-
-  def set_input_xml(self, input_xml):
-    self.input_xml = input_xml
-    self.root = ElementTree.ElementTree(
-      ElementTree.fromstring(self.input_xml)).getroot()
-
-  @staticmethod
-  def parse_element(element: ElementTree.Element):
-    """
-    Получает элемент BPMN схемы.
-    Возвращает словарь в котором ключ это идентификатор элемента, а значение
-    это словарь всех атрибутов элемента.
-    """
-    attrs = {
-      'tag': element.tag.split('}')[-1],
-      'text': '' if not element.text else element.text.strip()
-    }
-
-    if element.attrib:
-      attrs.update(element.attrib)
-
-    children = list(element)
-    if len(children):
-      child_elements = {}
-      for child in children:
-        child_elements.update(BpmnXmlManager.parse_element(child))
-      attrs['children'] = child_elements
-
-    try:
-      return {attrs['id']: attrs}
-    except KeyError:
-      return {attrs['text']: attrs}
-
-  def extract_process_dict_repr(self):
-    root = ElementTree.fromstring(self.input_xml)
-    processes = root.findall(
-      f'./{self.root_tag_name}', namespaces=self.namespaces)
-
-    if not processes:
-      raise ValueError("BPMN XML is not valid: aint no <bpmn:process> tag")
-
-    # todo добавить поддержку схем с несколькими процессами
-    first_process = processes[0]
-    data = BpmnXmlManager.parse_element(first_process)
-
-    return data
-
-  def generate_di_layer_xml(self, di_layer_dict):
-    for k, v in self.namespaces.items():
-      ElementTree.register_namespace(k, v)
-
-    shapes = self.root.findall(
-      ".//bpmndi:BPMNShape", namespaces=self.namespaces)
-    for shape in shapes:
-      element_id = shape.attrib['bpmnElement']
-
-      if 'Participant' in element_id:
-        element_id = 'laneSet'
-
-      if element_id in di_layer_dict:
-        bounds = shape.find("./dc:Bounds", namespaces=self.namespaces)
-        bounds.attrib['x'] = str(di_layer_dict[element_id]['x'])
-        bounds.attrib['y'] = str(di_layer_dict[element_id]['y'])
-        bounds.attrib['width'] = str(di_layer_dict[element_id]['w'])
-        bounds.attrib['height'] = str(di_layer_dict[element_id]['h'])
-
-        label = shape.find("./bpmndi:BPMNLabel", namespaces=self.namespaces)
-        l_bounds = label.find("./dc:Bounds", namespaces=self.namespaces)
-        try:
-          l_bounds.attrib['x'] = str(
-            di_layer_dict[element_id]['x'] +
-            di_layer_dict[element_id].get('label_dx')
-          )
-          l_bounds.attrib['y'] = str(
-            di_layer_dict[element_id]['y'] +
-            di_layer_dict[element_id].get('label_dy')
-          )
-        except TypeError:
-          pass
-
-    shapes = self.root.findall(
-      ".//bpmndi:BPMNEdge", namespaces=self.namespaces)
-    for shape in shapes:
-      edge_id = shape.get('bpmnElement')
-
-      if edge_id in di_layer_dict:
-        new_waypoints = di_layer_dict[edge_id]['waypoints']
-
-        for wp in shape.findall('.//di:waypoint', namespaces=self.namespaces):
-          shape.remove(wp)
-
-        for point in new_waypoints:
-          waypoint = ElementTree.SubElement(
-            shape, '{%s}waypoint' % self.namespaces['di'])
-          waypoint.set('x', str(point[0]))
-          waypoint.set('y', str(point[1]))
-
-        label = shape.find("./bpmndi:BPMNLabel", namespaces=self.namespaces)
-        if label:
-          l_bounds = label.find("./dc:Bounds", namespaces=self.namespaces)
-          l_bounds.attrib['x'] = str(di_layer_dict[edge_id]['label'][0])
-          l_bounds.attrib['y'] = str(di_layer_dict[edge_id]['label'][1])
-
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + \
-           ElementTree.tostring(
-             self.root, encoding='unicode', method='xml').strip()
-
-  def collect_sizes(self):
-    self.sizes_dict = {}
-
-    root = ElementTree.fromstring(self.input_xml)
-    diagram_node = root.find(
-      './/bpmndi:BPMNDiagram', namespaces=self.namespaces)
-
-    if diagram_node is not None:
-      shapes = diagram_node.findall(
-        './/bpmndi:BPMNShape', namespaces=self.namespaces)
-      for shape in shapes:
-        bounds = shape.find('dc:Bounds', namespaces=self.namespaces)
-        if bounds is not None:
-          element_id = shape.get('bpmnElement')
-          width = float(bounds.get('width'))
-          height = float(bounds.get('height'))
-          x = float(bounds.get('x'))
-          y = float(bounds.get('y'))
-          entry = {'width': width, 'height': height, 'x': x, 'y': y}
-
-          label_element = shape.find(
-            'bpmndi:BPMNLabel', namespaces=self.namespaces)
-          if label_element is not None:
-            label_bounds = label_element.find(
-              'dc:Bounds', namespaces=self.namespaces)
-            if label_bounds is not None:
-              label_dx = float(label_bounds.get('x'))
-              label_dy = float(label_bounds.get('y'))
-              entry.update({
-                'label_dx': label_dx - entry['x'],
-                'label_dy': label_dy - entry['y']})
-
-          self.sizes_dict[element_id] = entry
-
-
-class Subprocess(dict):
-  def __init__(self, data: Dict):
-    super().__init__()
-    self.update(data)
-    self.id: Optional[str]
-    self.lane: Optional[int]
-    self.grid: Dict[str, Dict[str, List[int]]] = {}
-
-
-class BpmnLayoutGenerator:
-
-  def __init__(self):
-    self.branch_counter: int = 1
-    self.repr: dict = {}
-    self.sizes: dict = {}
-    self.grid: Dict[Literal['cols', 'rows'], List[float]] = {}
-    self.subprocesses: list = []
-    self.start_events_ids: List[str] = []
-    self.visited_nodes_ids: List[str] = []
-    self.nodes_to_visit_ids: List[str] = []
-    self.num_of_brunches: int = 0
-    self.visual_indent: float = 12.5
-    self.elem_params: Dict[str, Dict[
-      Literal['id', 'c', 'r', 'w', 'h', 'x', 'y', 'p', 'spec'],
-      str or int or float
-    ]] = {}
-    self.pool_elem_shift = 30.0  # todo считать по исходному di слою
-    self.edges_params: Dict[str, Dict] = {}
-    self.change_event_lanes = True
-    self.change_closing_gateways_lanes = True
-    self.lanes_cache = {}
-    self.gateway_gap = 25.0
-
-  def generate_di_layer(self, tags_dict_repr, sizes):
-    self.repr = list(tags_dict_repr.values())[0]['children']
-    self.sizes = sizes
-
-    self.call_process_handler('add_structure_attrs')
-    self.call_process_handler('calc_grid_structure')
-    self.calc_grid_sizes()
-    self.call_process_handler('calc_elems_coords')
-    self.call_process_handler('calc_edges')
-    self.optimize_layout()
-    self.update_pool()
-
-  @staticmethod
-  def _get_arrow_endpoint_node(
-          arrow_id, direction: Literal['source', 'target'], structure):
-
-    return structure[arrow_id][f'{direction}Ref']
-
-  @staticmethod
-  def _get_connected_flows_keyvalues(
-          parent_node_id,
-          structure,
-          direction: Literal['incoming', 'outgoing']):
-
-    return filter(
-      lambda x: x[1]['tag'] == direction,
-      structure[parent_node_id]['children'].items())
-
-  def _get_connected_nodes_ids(
-          self,
-          parent_node_id,
-          structure,
-          direction: Literal['source', 'target']):
-
-    flow_direction: Literal['incoming', 'outgoing'] = 'incoming'
-    if direction == 'target':
-      flow_direction = 'outgoing'
-
-    connected_flows_keyvalues = self._get_connected_flows_keyvalues(
-      parent_node_id, structure, flow_direction)
-
-    return list(map(
-      lambda x: self._get_arrow_endpoint_node(x[0], direction, structure),
-      connected_flows_keyvalues))
-
-  def _explore_neighboring_nodes(self, parent_node_id, structure):
-    """
-    Ищем следующие элементы. Первый возвращаем,
-    остальные помечаем к посещению.
-    """
-    target_nodes_ids = self._get_connected_nodes_ids(
-      parent_node_id, structure, 'target')
-
-    self.nodes_to_visit_ids += target_nodes_ids[1:]
-
-    try:
-      structure[target_nodes_ids[0]].setdefault('branch', self.branch_counter)
-      return target_nodes_ids[0]
-    except IndexError:
-      return None
-
-  def _add_subprocess(self, structure, elem_id):
-    self.subprocesses.append(
-      Subprocess(structure[elem_id]['children']))
-    self.subprocesses[-1].id = elem_id
-    self.subprocesses[-1].lane = self._get_elem_lane_number(elem_id) \
-                                 or structure.lane
-
-  def _traverse_and_assign_branch_numbers(self, initial_elem_id, structure):
-    """
-    Проходим всю ветку начального элемента и делаем рекурсивный вызов
-    для следующих обнаруженных элементов, которые нужно посетить.
-    """
-
-    if 'branch' not in structure[initial_elem_id]:
-
-      structure[initial_elem_id]['branch'] = self.branch_counter
-      if structure[initial_elem_id]['tag'] == 'subProcess':
-        self._add_subprocess(structure, initial_elem_id)
-
-      next_elem_id = self._explore_neighboring_nodes(initial_elem_id,
-                                                     structure)
-      while next_elem_id:
-        if structure[next_elem_id]['tag'] == 'subProcess':
-          self._add_subprocess(structure, next_elem_id)
-
-        next_elem_id = self._explore_neighboring_nodes(next_elem_id, structure)
-
-      self.branch_counter += 1
-
-    next_branch_first_elem = self.nodes_to_visit_ids.pop()
-    try:
-      self._traverse_and_assign_branch_numbers(next_branch_first_elem,
-                                               structure)
-    except IndexError:
-      pass
-
-  @staticmethod
-  def _get_start_events_ids(process):
-    return [v['id'] for k, v in process.items() if
-            v.get('tag') == 'startEvent']
-
-  def add_structure_attrs(self, structure):
-    """
-    Собираем все стартовые события и запускаем разметку ветвей схемы.
-    """
-    self.branch_counter = 1
-    self.start_events_ids = self._get_start_events_ids(structure)
-    for initial_elem_id in self.start_events_ids:
-      self._traverse_and_assign_branch_numbers(initial_elem_id, structure)
-
-  def call_process_handler(self, handler_name):
-    getattr(self, handler_name)(self.repr)
-
-    for subprocess in self.subprocesses:
-      getattr(self, handler_name)(subprocess)
-
-  def calc_grid_structure(self, structure):
-    """
-    Итерируемся по номерам столбцов и подбираем элементы для размещения в них.
-    todo рефачить
-    """
-    current_col_elems_ids: List[str] = self._get_start_events_ids(structure)
-    delayed_processing_queue: Set[str] = set([])
-    source_nodes_ids_cache: Dict[str: Tuple[str]] = {}
-    target_nodes_ids_cache: Dict[str: Tuple[str]] = {}
-
-    col = 1
-    while len(current_col_elems_ids):
-      next_col_elems_ids: List[str] = []
-      for _id in current_col_elems_ids:
-        if 'col' not in structure[_id]:
-
-          target_nodes_ids_cache[_id] = target_nodes_ids = \
-            tuple(self._get_connected_nodes_ids(_id, structure, 'target'))
-
-          source_nodes_ids_cache[_id] = source_nodes_ids = \
-            tuple(self._get_connected_nodes_ids(_id, structure, 'source'))
-
-          if len(source_nodes_ids) < 2:
-
-            structure[_id]['col'] = col
-
-            for targ_node_id in target_nodes_ids:
-              next_col_elems_ids.append(targ_node_id)
-
-          else:
-            delayed_processing_queue.add(_id)
-
-      ids_to_remove_from_queue = []
-      for _id in delayed_processing_queue:
-        checked_reasons: List[bool] = list(map(
-          lambda x: 'col' in structure[x],
-          source_nodes_ids_cache[_id]))
-
-        are_source_nodes_placed_in_this_col = reduce(
-          lambda x, y: ('col' in structure[x] and structure[x]['col'] == col)
-          or ('col' in structure[y] and structure[y]['col'] == col),
-          source_nodes_ids_cache[_id])
-
-        is_element_needs_handling = reduce(
-          lambda x, y: x and y, checked_reasons
-        ) and not are_source_nodes_placed_in_this_col
-
-        if is_element_needs_handling:
-          ids_to_remove_from_queue.append(_id)
-
-          if 'col' not in structure[_id]:
-
-            structure[_id]['col'] = col
-
-            for targ_node_id in target_nodes_ids_cache[_id]:
-              next_col_elems_ids.append(targ_node_id)
-
-      while len(ids_to_remove_from_queue):
-        _id = ids_to_remove_from_queue.pop()
-        delayed_processing_queue.remove(_id)
-
-      current_col_elems_ids = next_col_elems_ids
-      col += 1
-
-  def calc_grid_sizes(self):
-    """
-    Рассчитываем положение каждого элемента в сетке исходя из его
-    ветки, номера в ветке и дорожки. Затем рассчитываем структуру
-    self.grid в формате:
-    {"cols": [0, 0, 0, ..], "rows": [0, 0, 0, ..]}
-    """
-    filtered_process = list(filter(
-      lambda x: x['tag'] not in ['sequenceFlow', 'laneSet'],
-      self.repr.values()))
-    self.num_of_brunches = reduce(
-      lambda acc, item: max(acc, item['branch']), filtered_process, 0)
-
-    for subprocess in reversed(self.subprocesses):
-      params_list = []
-      for _id, elem in subprocess.items():
-
-        if elem['tag'] in ['laneSet', 'sequenceFlow', 'outgoing', 'incoming']:
-          continue
-
-        # все элементы развернутого подпроцесса находятся в одной дорожке
-        # (см ограничения в readme)
-        params_list.append(
-          self._calc_element_grid_params(elem, subprocess.lane, subprocess.id))
-
-      self._update_grid(subprocess.grid, params_list)
-
-      subprocess.grid['rows'] = [
-        self.visual_indent, *subprocess.grid['rows'], self.visual_indent]
-      for v in [
-        i for i in self.elem_params.values() if subprocess.id == i['p']]:
-        v['r'] += 1
-
-    params_list = []
-    for _id, elem in self.repr.items():
-
-      if elem['tag'] in ['laneSet', 'sequenceFlow', 'outgoing', 'incoming']:
-        continue
-
-      if self.change_event_lanes and 'Event' in elem['tag']\
-              or \
-              self.change_closing_gateways_lanes and 'Gateway' in elem['tag']:
-        source_nodes_ids = self._get_connected_nodes_ids(
-          elem['id'], self.repr, 'source')
-        if len(source_nodes_ids) and\
-                elem['branch'] == self.repr[source_nodes_ids[0]]['branch']:
-          lane = self.lanes_cache.get(source_nodes_ids[0])\
-                 or self._get_elem_lane_number(source_nodes_ids[0])
-          self.lanes_cache.update({_id: lane})
-        else:
-          lane = self._get_elem_lane_number(_id)
-      else:
-        lane = self._get_elem_lane_number(_id)
-
-      params_list.append(self._calc_element_grid_params(elem, lane))
-
-    self._update_grid(self.grid, params_list)
-
-  def _calc_element_grid_params(self, elem, lane, process=None):
-
-    subprocess_width, subprocess_height = None, None
-    if elem['tag'] == 'subProcess':
-      subprocess = list(
-        filter(lambda x: x.id == elem['id'], self.subprocesses))[0]
-      subprocess_width, subprocess_height = \
-        sum(subprocess.grid['cols']), sum(subprocess.grid['rows'])
-
-    return {
-      'id': elem['id'],
-      'c': (elem['col'] - 1) * self.num_of_brunches + elem['branch'],
-      'r': (lane - 1) * self.num_of_brunches + elem['branch'],
-      'w': subprocess_width or self.sizes[elem['id']]['width'],
-      'h': subprocess_height or self.sizes[elem['id']]['height'],
-      'p': process,
-      'label_dx': self.sizes[elem['id']].get('label_dx'),
-      'label_dy': self.sizes[elem['id']].get('label_dy')}
-
-  def _update_grid(self, grid, params_list):
-    self.elem_params.update({i['id']: i for i in params_list})
-
-    max_col_idx = max(map(lambda x: x['c'], params_list))
-    max_row_idx = max(map(lambda x: x['r'], params_list))
-
-    grid['cols'] = [0.0] * max_col_idx
-    grid['rows'] = [0.0] * max_row_idx
-
-    # todo выделить в одну функцию для строк и колонок
-    for idx, _ in enumerate(grid['cols']):
-      try:
-        grid['cols'][idx] = max(map(
-          lambda x: x['w'],
-          list(filter(lambda y: y['c'] == idx + 1, params_list))
-        )) + 2 * self.visual_indent
-      except ValueError:
-        grid['cols'][idx] = 0.0
-
-    for idx, _ in enumerate(grid['rows']):
-      try:
-        grid['rows'][idx] = max(map(
-          lambda x: x['h'],
-          list(filter(lambda y: y['r'] == idx + 1, params_list))
-        )) + 2 * self.visual_indent
-      except ValueError:
-        grid['rows'][idx] = 0.0
-
-  def _get_elem_lane_number(self, elem_id):
-    lane_set_id = None
-    for key in self.repr.keys():
-      if self.repr[key]['tag'] == 'laneSet':
-        lane_set_id = key
-        break
-
-    lanes = list(self.repr[lane_set_id]["children"].values())
-    for idx, lane in enumerate(lanes):
-      if elem_id in lane['children']:
-        return idx + 1
-    return None
-
-  def calc_elems_coords(self, structure):
-    """размещаем элементы внутри ячеек сетки (считаем координаты)"""
-
-    subprocess_shift_left, subprocess_shift_top = 0.0, 0.0
-    try:
-      grid = structure.grid
-      subprocess_shift_left = self.elem_params[structure.id]['x']
-      subprocess_shift_top = self.elem_params[structure.id]['y']
-    except AttributeError:
-      grid = self.grid
-
-    for key in structure.keys():
-
-      if key not in self.elem_params:
-        continue
-
-      params = self.elem_params[key]
-
-      cell_width = grid['cols'][params['c'] - 1]
-      cell_height = grid['rows'][params['r'] - 1]
-
-      accumulated_width = sum(grid['cols'][:params['c'] - 1])
-      accumulated_height = sum(grid['rows'][:params['r'] - 1])
-
-      params.update({
-        'x': accumulated_width +
-             (cell_width - params['w']) / 2 +
-             subprocess_shift_left,
-        'y': accumulated_height +
-             (cell_height - params['h']) / 2 +
-             subprocess_shift_top})
-
-  def update_pool(self):
-    for elem in self.repr.values():
-      if elem['tag'] != 'laneSet':
-        continue
-
-      lanes_count = len(elem['children'])
-      lane_size = len(self.grid['rows']) // lanes_count
-      lanes = [self.grid['rows'][i * lane_size:(i + 1) * lane_size] for i in
-               range(lanes_count)]
-      heights = [sum(lane) for lane in lanes]
-      width = sum(self.grid['cols'])
-
-      self.elem_params['laneSet'] = {
-        'x': -self.pool_elem_shift,
-        'y': 0.0,
-        'w': width + self.pool_elem_shift,
-        'h': sum(heights),
-        'spec': 'laneSet'}
-
-      y_accumulator = 0
-      for i, lane in enumerate(elem['children'].values()):
-        self.elem_params[lane['id']] = {
-          'x': 0.0,
-          'y': y_accumulator,
-          'w': width,
-          'h': heights[i],
-          'spec': 'lane'}
-        y_accumulator += heights[i]
-
-      break
-
-  def calc_edges(self, structure):
-    """
-    Для каждой стрелки  определяем ее геометрию (как она идет от элемента
-    к элементу). Далее в зависимости от геометрии этой стрелки:
-    - получаем координаты начальной и конечной точки
-    - рассчитываем промежуточные точки
-    - добавляем массив точек этой стрелки в self.edges_params
-    """
-
-    for k, v in structure.items():
-      if not v['tag'] == 'sequenceFlow':
-        continue
-
-      source_params = self.elem_params[v['sourceRef']]
-      target_params = self.elem_params[v['targetRef']]
-
-      arrow_type = 'rl'
-      is_right_shift = source_params['c'] < target_params['c']
-      is_down_shift = source_params['r'] < target_params['r']
-      is_up_shift = source_params['r'] > target_params['r']
-
-      if is_right_shift and is_down_shift \
-              and 'Gateway' in source_params['id'] \
-              and not self._is_upper_branch_of_gateway(source_params['id'], k):
-        arrow_type = 'bl'
-
-      elif is_right_shift and is_down_shift:
-        arrow_type = 'rt'
-
-      elif is_right_shift and is_up_shift \
-              and 'Gateway' in target_params['id'] \
-              and not self._is_upper_branch_of_gateway(target_params['id'], k):
-        arrow_type = 'rb'
-
-      elif is_right_shift and is_up_shift:
-        arrow_type = 'tl'
-
-      elif 'Gateway' in source_params['id'] \
-              and 'Gateway' in target_params['id']\
-              and not self._is_upper_branch_of_gateway(source_params['id'], k):
-        arrow_type = 'bb'
-
-      elif not is_right_shift:
-        arrow_type = 'tt'
-
-      first_waypoint = self._get_node_handle_coords(
-        source_params['id'], arrow_type[0])
-      last_waypoint = self._get_node_handle_coords(
-        target_params['id'], arrow_type[1])
-      if arrow_type in ['bl', 'tl']:
-        waypoints = [
-          first_waypoint,
-          (first_waypoint[0], last_waypoint[1]),
-          last_waypoint]
-      elif arrow_type in ['rb', 'rt']:
-        waypoints = [
-          first_waypoint,
-          (last_waypoint[0], first_waypoint[1]),
-          last_waypoint]
-      elif arrow_type == 'bb':
-        # todo теперь в self.elem_params есть id процесса, можно
-        #  упростить это все
-        lower_row = max([source_params['r'], target_params['r']])
-        elems_of_that_row = list(filter(
-          lambda x: x['r'] == lower_row,
-          [i for i in self.elem_params.values() if 'r' in i]
-        ))
-        elems_of_this_structure = list(filter(
-          lambda x: x['id'] in [e['id'] for e in elems_of_that_row],
-          [i for i in structure.values() if 'id' in i]))
-        largest_elem = max(
-          elems_of_this_structure,
-          key=lambda x: self.elem_params[x['id']]['h'])
-        largest_elem_params = self.elem_params[largest_elem['id']]
-        y = largest_elem_params['y'] + largest_elem_params['h'] \
-            + self.visual_indent
-        waypoints = [
-          first_waypoint,
-          (first_waypoint[0], y),
-          (last_waypoint[0], y),
-          last_waypoint]
-      else:
-        waypoints = [first_waypoint, last_waypoint]
-
-      self.edges_params.update({k: {
-        'waypoints': waypoints,
-        'label': tuple(x + self.visual_indent / 2 for x in first_waypoint)}})
-
-  def _get_node_handle_coords(self, node_id, handle_type):
-    params = self.elem_params[node_id]
-    if handle_type == 'r':
-      return params['x'] + params['w'], params['y'] + params['h'] / 2
-    elif handle_type == 'l':
-      return params['x'], params['y'] + params['h'] / 2
-    elif handle_type == 'b':
-      return params['x'] + params['w'] / 2, params['y'] + params['h']
-    elif handle_type == 't':
-      return params['x'] + params['w'] / 2, params['y']
-
-  def _is_upper_branch_of_gateway(
-          self, gateway_id, flow_id, branch_type='outgoing'):
-
-    def _(elements):
-      try:
-        return list(filter(
-          lambda x: x[1]['tag'] == branch_type,
-          elements[gateway_id]['children'].items()))[0][0]
-
-      except KeyError:
-        return None
-
-    for s in [self.repr, *self.subprocesses]:
-      res = _(s)
-      if res:
-        return res == flow_id
-
-    raise KeyError
-
-  def optimize_layout(self):
-    col = len(self.grid['cols'])
-    while col:
-      col = self._shift_elements(col, 'cols')
-
-  def _shift_elements(self, idx, axis: Literal['cols', 'rows']):
-    """
-    Пытаемся разделить схему на две части и сдвинуть элементы по выбранному
-      направлению.
-    :param idx: номер столбца или колонки начиная с которого нужно сдвинуть
-      элементы
-    :param axis: измерение по которому происходит деление схемы для сдвига
-    """
-
-    other_axis: Literal['cols', 'rows'] = 'cols'
-    if axis == 'cols':
-      other_axis = 'rows'
-
-    elements_to_shift = list(self._filter_elements(idx, axis, 'end'))
-    rest_els = list(self._filter_elements(idx, axis, 'begin'))
-
-    # проходимся вдоль линии сдвига, определяем для каждой "полосы" расстояние
-    #  между сдвигаемыми группами элементов. Минимальное из этих расстояний
-    #  это то расстояние, на которое можно сдвинуть элементы без наложения
-    dim = cast(Literal['x', 'y'], 'x' if axis == 'cols' else 'y')
-    distances = []
-    for i, _ in enumerate(self.grid[other_axis]):
-
-      border_shifting_elem = {'x': float('inf'), 'y': float('inf')}
-      try:
-        border_shifting_elem = min(
-          self._filter_elements(i + 1, other_axis, 'exact', elements_to_shift),
-          key=lambda e: e[dim])
-      except ValueError:
-        pass
-
-      border_static_elem = {'x': 0, 'y': 0}
-      try:
-        border_static_elem = max(
-          self._filter_elements(i + 1, other_axis, 'exact', rest_els),
-          key=lambda e: e[dim])
-      except ValueError:
-        pass
-
-      shifting_projection = border_shifting_elem[dim]
-      if border_shifting_elem.get('add_gap'):
-        shifting_projection -= self.gateway_gap
-
-      static_projection = border_static_elem[dim]
-      if border_static_elem.get('add_gap'):
-        static_projection += self.gateway_gap
-
-      distances.append(shifting_projection - static_projection)
-
-    shift_value = max(min(distances) - 2 * self.visual_indent, 0)
-
-    if not shift_value:
-      return idx - 1
-
-    # сдвигаем каждый элемент на вычисленную величину
-    closest_shifted_dot = float('inf')
-    for elem in elements_to_shift:
-      if 'id' in elem:
-        elem[dim] -= shift_value
-        closest_shifted_dot = min(elem[dim], closest_shifted_dot)
-      elif not elem['is_label']:
-        self._shift_single_waypoint(elem, shift_value, dim)
-
-    affected_lane = self._get_lane_for_coord(closest_shifted_dot, axis) + 1
-    idx = idx - 1 if affected_lane == idx else affected_lane
-
-    return idx
-
-  def _get_lane_for_coord(self, dot_projection, axis):
-    acc = 0
-    for i, size in enumerate(self.grid[axis]):
-      acc += size
-      if dot_projection < acc:
-        return i
-    return len(self.grid[axis]) - 1
-
-  def _shift_single_waypoint(
-          self, wp_data, shift_value, dim: Literal['x', 'y']):
-
-    edge = self.edges_params[wp_data['parent']]
-    wp_coords = edge['waypoints'][wp_data['idx']]
-    if dim == 'x':
-      edge['waypoints'][wp_data['idx']] = (
-        wp_coords[0] - shift_value, wp_coords[1])
-    else:
-      edge['waypoints'][wp_data['idx']] = (
-        wp_coords[0], wp_coords[1] - shift_value)
-
-  def _get_converted_waypoints(self):
-    result = []
-    for flow_id in self.edges_params.keys():
-
-      waypoints = self.edges_params[flow_id]['waypoints']
-      for idx, wp in enumerate(waypoints):
-        wp_obj = {
-          'x': wp[0], 'y': wp[1], 'idx': idx, 'is_label': False,
-          'parent': flow_id, 'is_virtual': False, 'is_intermediate': False,
-          'add_gap': False}
-        if idx != 0 and idx != len(waypoints) - 1:
-          wp_obj['is_intermediate'] = True
-          wp_obj['add_gap'] = True
-        result.append(wp_obj)
-
-      label = self.edges_params[flow_id]['label']
-      result.append(
-        {'x': label[0], 'y': label[1], 'is_label': True, 'idx': -1,
-         'parent': flow_id, 'is_virtual': False, 'is_intermediate': True,
-         'add_gap': False})
-
-    return result
-
-  def _get_virtual_waypoints(self, axis):
-    axis_idx = 0 if axis == 'cols' else 1
-    axis_xy = 'x' if axis == 'cols' else 'y'
-    other_axis_xy = 'y' if axis == 'cols' else 'x'
-    filtered_data = deepcopy(self.edges_params)
-
-    for key in list(filtered_data.keys()):
-      waypoints = filtered_data[key]['waypoints']
-      x_counts = Counter(x for x, y in waypoints)
-      new_waypoints = [
-        point for point in waypoints if x_counts.get(point[axis_idx], 0) > 1]
-
-      filtered_data[key]['waypoints'] = new_waypoints
-
-      if not new_waypoints:
-        del filtered_data[key]
-
-    acc = 0
-    virtual_waypoints = []
-    for key, val in filtered_data.items():
-      coords = list(map(lambda x: x[1 - axis_idx], val['waypoints']))
-      start_coord, end_coord = min(coords), max(coords)
-      const_component = val['waypoints'][0][axis_idx]
-      for bar in self.grid[axis]:
-        acc += bar
-        if start_coord < acc < end_coord:
-          virtual_waypoints.append({
-            'is_label': False, 'parent': key, 'idx': None, 'add_gap': True,
-            'is_virtual': True, axis_xy: const_component,
-            other_axis_xy: (2 * acc + bar) / 2})
-
-    return virtual_waypoints
-
-  def _filter_elements(self, idx: int, axis: Literal['cols', 'rows'],
-                       direction: Literal['begin', 'end', 'exact'],
-                       els_to_filter=None):
-    """
-    :param idx: номер столбца или колонки по которому нужно разделить элементы,
-      нумерация начинается с 1
-    :param axis: измерение по которому происходит визуальное деление схемы
-      (вертикально или горизонтально)
-    :param direction: какие части вернуть: начала или концы. Переданный idx
-      входит в конец но не входит в начало.
-    :return: фильтр элементов, узлов стрелок и лэйблов, полученный
-      из self.elem_params и self.edges_params. Все вэйпойнты распакованы
-      в общий список, в этот список добавлены:
-        - лэйблы к стрелкам
-        - виртуальные вэйпойнты (в точках пересечеия поперечных стрелок с
-          центральными линиями сетки)
-      К каждому
-      вэйпойнту добавлен id стрелки-родителя и признак является ли вэйпойнт
-      лэйблом.
-    """
-
-    if not self.grid[axis][idx - 1]:
-      return filter(lambda x: None, [])
-
-    def construct_filter_lambda():
-      _axis = 'x' if axis == 'cols' else 'y'
-      filter_function_mapping = {
-        'begin': lambda x: x[_axis] < lower_border,
-        'end': lambda x: x[_axis] >= lower_border,
-        'exact': lambda x: lower_border <= x[_axis] < upper_border
-      }
-      return filter_function_mapping[direction]
-
-    lower_border = sum(self.grid[axis][:idx - 1])
-    upper_border = lower_border + self.grid[axis][idx - 1]
-
-    if not els_to_filter:
-      converted_waypoints = self._get_converted_waypoints()
-      converted_waypoints += self._get_virtual_waypoints(axis)
-      return itertools.chain(
-        filter(construct_filter_lambda(), self.elem_params.values()),
-        filter(construct_filter_lambda(), converted_waypoints))
-
-    else:
-      return filter(construct_filter_lambda(), els_to_filter)
-
+    """Чтение BPMN XML и запись в него пересчитанного DI-слоя."""
+
+    def __init__(self):
+        self.namespaces = dict(NS)
+        self.input_xml = None
+        self.root = None
+
+    def set_input_xml(self, input_xml):
+        self.input_xml = input_xml
+        self.root = ElementTree.ElementTree(
+            ElementTree.fromstring(input_xml)).getroot()
+
+    def _set_bounds(self, element, rect):
+        bounds = element.find('dc:Bounds', self.namespaces)
+        if bounds is None:
+            return
+        bounds.attrib['x'] = _num(rect['x'])
+        bounds.attrib['y'] = _num(rect['y'])
+        bounds.attrib['width'] = _num(rect['w'])
+        bounds.attrib['height'] = _num(rect['h'])
+
+    def _set_label(self, owner, rect):
+        """Подпись (BPMNLabel) фигуры или ребра: Bounds = плашка подписи."""
+        label = owner.find('bpmndi:BPMNLabel', self.namespaces)
+        if label is None:
+            label = ElementTree.SubElement(
+                owner, '{%s}BPMNLabel' % self.namespaces['bpmndi'])
+        bounds = label.find('dc:Bounds', self.namespaces)
+        if bounds is None:
+            bounds = ElementTree.SubElement(
+                label, '{%s}Bounds' % self.namespaces['dc'])
+        bounds.set('x', _num(rect['x']))
+        bounds.set('y', _num(rect['y']))
+        bounds.set('width', _num(rect['w']))
+        bounds.set('height', _num(rect['h']))
+
+    def generate_di_layer_xml(self, di_layer):
+        """Применить DI-словарь и вернуть XML (текст).
+
+        di_layer = {'shapes': {id: {x, y, w, h, label?}}, 'edges': {id:
+        {waypoints, label?}}}; ключ 'laneSet' — фигура Participant (пул).
+        Для фигур обновляются dc:Bounds и (если задана) BPMNLabel; для
+        рёбер — waypoints (перед BPMNLabel) и подпись.
+        """
+        for k, v in self.namespaces.items():
+            ElementTree.register_namespace(k, v)
+        ns = self.namespaces
+        for shape in self.root.findall('.//bpmndi:BPMNShape', ns):
+            ref = shape.attrib['bpmnElement']
+            key = 'laneSet' if 'Participant' in ref else ref
+            data = di_layer['shapes'].get(key)
+            if data is None:
+                continue
+            self._set_bounds(shape, data)
+            if data.get('label') is not None:
+                self._set_label(shape, data['label'])
+        for edge in self.root.findall('.//bpmndi:BPMNEdge', ns):
+            ref = edge.get('bpmnElement')
+            data = di_layer['edges'].get(ref)
+            if data is None:
+                continue
+            label = edge.find('bpmndi:BPMNLabel', ns)
+            for wp in edge.findall('di:waypoint', ns):
+                edge.remove(wp)
+            pos = list(edge).index(label) if label is not None else len(edge)
+            for i, point in enumerate(data['waypoints']):
+                waypoint = ElementTree.Element('{%s}waypoint' % ns['di'])
+                waypoint.set('x', _num(point[0]))
+                waypoint.set('y', _num(point[1]))
+                edge.insert(pos + i, waypoint)
+            if data.get('label') is not None:
+                self._set_label(edge, data['label'])
+        return '<?xml version="1.0" encoding="UTF-8"?>\n' + \
+            ElementTree.tostring(self.root, encoding='unicode',
+                                 method='xml').strip()
+
+
+# ============================================================================
+# Окно: выбор файла → «Пересчитать di слой» → «Сохранить файл»
+# ============================================================================
 
 class BpmnDiEditorGui(tk.Tk):
-  def __init__(self):
-    super().__init__()
-    self.title('BPMN Viewer')
+    def __init__(self):
+        super().__init__()
+        self.title('BPMN Viewer')
 
-    self.entry_file = None
-    self.chk_var = None
-    self.text_xml = None
+        self.entry_file = None
+        self.chk_var = None
+        self.text_xml = None
 
-    self.bg_color = '#2B2B2B'
-    self.text_bg_color = '#1E1E1E'
-    self.button_bg_color = '#3D59AB'
-    self.button_fg_color = '#CCCCCC'
-    self.scrollbar_color = '#333333'
-    self.toolbar_bg_color = '#2B2B2B'
-    self.border_color = '#444444'
-    self.checkbox_bg_color = '#2B2B2B'
-    self.checkbox_fg_color = '#BBBBBB'
-    self.checkbox_ind_color = '#FFBBBB'
+        self.bg_color = '#2B2B2B'
+        self.text_bg_color = '#1E1E1E'
+        self.button_bg_color = '#3D59AB'
+        self.button_fg_color = '#CCCCCC'
+        self.scrollbar_color = '#333333'
+        self.toolbar_bg_color = '#2B2B2B'
+        self.border_color = '#444444'
+        self.checkbox_bg_color = '#2B2B2B'
+        self.checkbox_fg_color = '#BBBBBB'
+        self.checkbox_ind_color = '#FFBBBB'
 
-    self.configure(bg=self.bg_color)
-    style = ttk.Style()
-    style.theme_use('clam')
-    style.map('TCheckbutton', background=[('', self.checkbox_bg_color)],
-              foreground=[('', self.checkbox_fg_color)],
-              indicatorcolor=[('', self.checkbox_ind_color)])
-    style.map('TScrollbar', background=[('', self.scrollbar_color)],
-              troughcolor=[('', self.scrollbar_color)],
-              darkcolor=[('', self.scrollbar_color)],
-              lightcolor=[('', self.scrollbar_color)],
-              sliderrelief=[('', 'flat')])
+        self.configure(bg=self.bg_color)
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.map('TCheckbutton', background=[('', self.checkbox_bg_color)],
+                  foreground=[('', self.checkbox_fg_color)],
+                  indicatorcolor=[('', self.checkbox_ind_color)])
+        style.map('TScrollbar', background=[('', self.scrollbar_color)],
+                  troughcolor=[('', self.scrollbar_color)],
+                  darkcolor=[('', self.scrollbar_color)],
+                  lightcolor=[('', self.scrollbar_color)],
+                  sliderrelief=[('', 'flat')])
 
-    self.create_top_panel()
-    self.create_text_area()
+        self.create_top_panel()
+        self.create_text_area()
 
-    self.processor = BpmnXmlManager()
-    self.layout_generator = BpmnLayoutGenerator()
-    self.highlighter = XMLHighlighter(self.text_xml)
+        self.processor = BpmnXmlManager()
+        self.layout_generator = BpmnLayoutGenerator()
+        self.highlighter = XMLHighlighter(self.text_xml)
 
-  def create_top_panel(self):
-    toolbar_frame = tk.Frame(self, bg=self.toolbar_bg_color)
-    toolbar_frame.pack(fill=tk.X, side=tk.TOP, padx=10, pady=10)
+    def create_top_panel(self):
+        toolbar_frame = tk.Frame(self, bg=self.toolbar_bg_color)
+        toolbar_frame.pack(fill=tk.X, side=tk.TOP, padx=10, pady=10)
 
-    self.entry_file = tk.Entry(toolbar_frame, width=50,
-                               fg=self.button_fg_color, bg=self.text_bg_color,
-                               bd=2, relief=tk.SOLID,
-                               insertbackground=self.button_fg_color,
-                               highlightthickness=0,
-                               highlightbackground=self.border_color)
-    self.entry_file.pack(side=tk.LEFT)
-    self.entry_file.insert(tk.END, '/diagram.bpmn')
+        self.entry_file = tk.Entry(toolbar_frame, width=50,
+                                   fg=self.button_fg_color,
+                                   bg=self.text_bg_color,
+                                   bd=2, relief=tk.SOLID,
+                                   insertbackground=self.button_fg_color,
+                                   highlightthickness=0,
+                                   highlightbackground=self.border_color)
+        self.entry_file.pack(side=tk.LEFT)
+        self.entry_file.insert(tk.END, '/diagram.bpmn')
 
-    btn_select_file = tk.Button(toolbar_frame, text="Выбрать файл",
-                                command=self.select_file,
-                                bg=self.button_bg_color,
+        btn_select_file = tk.Button(toolbar_frame, text="Выбрать файл",
+                                    command=self.select_file,
+                                    bg=self.button_bg_color,
+                                    fg=self.button_fg_color,
+                                    activebackground=self.button_bg_color,
+                                    activeforeground=self.button_fg_color,
+                                    bd=2, relief=tk.RIDGE,
+                                    highlightthickness=0,
+                                    highlightbackground=self.border_color)
+        btn_select_file.pack(side=tk.LEFT, padx=5)
+
+        btn_calculate_di = tk.Button(toolbar_frame,
+                                     text="Пересчитать di слой",
+                                     command=self.convert_xml,
+                                     bg=self.button_bg_color,
+                                     fg=self.button_fg_color,
+                                     activebackground=self.button_bg_color,
+                                     activeforeground=self.button_fg_color,
+                                     bd=2, relief=tk.RIDGE,
+                                     highlightthickness=0,
+                                     highlightbackground=self.border_color)
+        btn_calculate_di.pack(side=tk.LEFT, padx=5)
+
+        btn_save_file = tk.Button(toolbar_frame, text="Сохранить файл",
+                                  command=self.save_file,
+                                  bg=self.button_bg_color,
+                                  fg=self.button_fg_color,
+                                  activebackground=self.button_bg_color,
+                                  activeforeground=self.button_fg_color,
+                                  bd=2, relief=tk.RIDGE,
+                                  highlightthickness=0,
+                                  highlightbackground=self.border_color)
+        btn_save_file.pack(side=tk.LEFT, padx=5)
+
+
+    def create_text_area(self):
+        text_frame = tk.Frame(self, bg=self.bg_color)
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.chk_var = tk.BooleanVar(value=False)
+        check_button = ttk.Checkbutton(text_frame, text="Включить подсветку",
+                                       variable=self.chk_var,
+                                       command=self.toggle_highlight)
+        check_button.pack(side=tk.BOTTOM, anchor=tk.E)
+
+        scrollbar_y = ttk.Scrollbar(text_frame, orient=tk.VERTICAL)
+        scrollbar_x = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL)
+        self.text_xml = tk.Text(text_frame, height=20, width=80, wrap=tk.NONE,
+                                yscrollcommand=scrollbar_y.set,
+                                xscrollcommand=scrollbar_x.set,
                                 fg=self.button_fg_color,
-                                activebackground=self.button_bg_color,
-                                activeforeground=self.button_fg_color, bd=2,
-                                relief=tk.RIDGE, highlightthickness=0,
-                                highlightbackground=self.border_color)
-    btn_select_file.pack(side=tk.LEFT, padx=5)
+                                bg=self.text_bg_color,
+                                insertbackground=self.button_fg_color,
+                                font=("Consolas", 12))
+        scrollbar_y.config(command=self.text_xml.yview)
+        scrollbar_x.config(command=self.text_xml.xview)
+        scrollbar_y.pack(side=tk.RIGHT, fill=tk.Y)
+        scrollbar_x.pack(side=tk.BOTTOM, fill=tk.X)
+        self.text_xml.pack(expand=True, fill=tk.BOTH)
 
-    btn_calculate_di = tk.Button(toolbar_frame, text="Пересчитать di слой",
-                                 command=self.convert_xml,
-                                 bg=self.button_bg_color,
-                                 fg=self.button_fg_color,
-                                 activebackground=self.button_bg_color,
-                                 activeforeground=self.button_fg_color, bd=2,
-                                 relief=tk.RIDGE, highlightthickness=0,
-                                 highlightbackground=self.border_color)
-    btn_calculate_di.pack(side=tk.LEFT, padx=5)
+    def toggle_highlight(self):
+        self.highlighter.is_enabled = not self.highlighter.is_enabled
+        if self.highlighter.is_enabled:
+            self.chk_var.set(True)
+            self.highlighter.highlight()
+        else:
+            self.chk_var.set(False)
+            for tag_type in self.highlighter.tags.keys():
+                self.text_xml.tag_remove(tag_type, "1.0", tk.END)
 
-    btn_save_file = tk.Button(toolbar_frame, text="Сохранить файл",
-                              command=self.save_file, bg=self.button_bg_color,
-                              fg=self.button_fg_color,
-                              activebackground=self.button_bg_color,
-                              activeforeground=self.button_fg_color, bd=2,
-                              relief=tk.RIDGE, highlightthickness=0,
-                              highlightbackground=self.border_color)
-    btn_save_file.pack(side=tk.LEFT, padx=5)
+    def select_file(self):
+        file_path = filedialog.askopenfilename(
+            filetypes=[("BPMN files", "*.bpmn")])
+        if file_path:
+            self.entry_file.delete(0, tk.END)
+            self.entry_file.insert(tk.END, file_path)
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    self.text_xml.delete('1.0', tk.END)
+                    self.text_xml.insert(tk.END, f.read())
+                    self.highlighter.highlight()
+            except Exception as e:
+                print(f'Ошибка чтения файла {file_path}: {e}')
 
-  def create_text_area(self):
-    text_frame = tk.Frame(self, bg=self.bg_color)
-    text_frame.pack(fill=tk.BOTH, expand=True)
+    def save_file(self):
+        current_filename = self.entry_file.get().strip()
+        base, ext = os.path.splitext(current_filename)
+        new_filename = f'{base}-autolayout{ext}'
+        try:
+            with open(new_filename, 'w', encoding='utf-8') as f:
+                f.write(self.text_xml.get("1.0", tk.END))
+            print(f'Файл успешно сохранён: {new_filename}')
+        except Exception as e:
+            print(f'Ошибка записи файла: {e}')
 
-    self.chk_var = tk.BooleanVar(value=False)
-    check_button = ttk.Checkbutton(text_frame, text="Включить подсветку",
-                                   variable=self.chk_var,
-                                   command=self.toggle_highlight)
-    check_button.pack(side=tk.BOTTOM, anchor=tk.E)
+    def on_focus_out(self, event):
+        self.highlighter.highlight()
 
-    scrollbar_y = ttk.Scrollbar(text_frame, orient=tk.VERTICAL)
-    scrollbar_x = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL)
-    self.text_xml = tk.Text(text_frame, height=20, width=80, wrap=tk.NONE,
-                            yscrollcommand=scrollbar_y.set,
-                            xscrollcommand=scrollbar_x.set,
-                            fg=self.button_fg_color, bg=self.text_bg_color,
-                            insertbackground=self.button_fg_color,
-                            font=("Consolas", 12))
-    scrollbar_y.config(command=self.text_xml.yview)
-    scrollbar_x.config(command=self.text_xml.xview)
-    scrollbar_y.pack(side=tk.RIGHT, fill=tk.Y)
-    scrollbar_x.pack(side=tk.BOTTOM, fill=tk.X)
-    self.text_xml.pack(expand=True, fill=tk.BOTH)
-
-  def toggle_highlight(self):
-    self.highlighter.is_enabled = not self.highlighter.is_enabled
-    if self.highlighter.is_enabled:
-      self.chk_var.set(True)
-      self.highlighter.highlight()
-    else:
-      self.chk_var.set(False)
-      for tag_type in self.highlighter.tags.keys():
-        self.text_xml.tag_remove(tag_type, "1.0", tk.END)
-
-  def select_file(self):
-    file_path = filedialog.askopenfilename(
-      filetypes=[("BPMN files", "*.bpmn")])
-    if file_path:
-      self.entry_file.delete(0, tk.END)
-      self.entry_file.insert(tk.END, file_path)
-      try:
-        with open(file_path, 'r') as f:
-          self.text_xml.delete('1.0', tk.END)
-          self.text_xml.insert(tk.END, f.read())
-          self.highlighter.highlight()
-      except Exception as e:
-        print(f'Ошибка чтения файла {file_path}: {e}')
-
-  def save_file(self):
-    current_filename = self.entry_file.get().strip()
-    base, ext = os.path.splitext(current_filename)
-    new_filename = f'{base}-autolayout{ext}'
-    try:
-      with open(new_filename, 'w') as f:
-        f.write(self.text_xml.get("1.0", tk.END))
-      print(f'Файл успешно сохранён: {new_filename}')
-    except Exception as e:
-      print(f'Ошибка записи файла: {e}')
-
-  def on_focus_out(self, event):
-    self.highlighter.highlight()
-
-  def convert_xml(self):
-    input_xml = self.text_xml.get('1.0', tk.END).strip()
-    try:
-      self.processor.set_input_xml(input_xml)
-      self.processor.collect_sizes()
-      process_elems = self.processor.extract_process_dict_repr()
-
-      # todo классы запутались: передавать процессор в генератор целиком ?
-      self.layout_generator.generate_di_layer(
-        process_elems, self.processor.sizes_dict)
-      di_layer_xml = self.processor.generate_di_layer_xml(
-        {**self.layout_generator.elem_params,
-         **self.layout_generator.edges_params})
-
-      self.text_xml.delete('1.0', tk.END)
-      self.text_xml.insert(tk.END, di_layer_xml)
-
-    except ElementTree.ParseError:
-      self.text_xml.insert(tk.END, 'XML is not valid')
+    def convert_xml(self):
+        input_xml = self.text_xml.get('1.0', tk.END).strip()
+        try:
+            self.processor.set_input_xml(input_xml)
+            di_layer = self.layout_generator.generate_di_layer(input_xml)
+            di_layer_xml = self.processor.generate_di_layer_xml(di_layer)
+            self.text_xml.delete('1.0', tk.END)
+            self.text_xml.insert(tk.END, di_layer_xml)
+        except ElementTree.ParseError:
+            self.text_xml.insert(tk.END, 'XML is not valid')
 
 
 class XMLHighlighter:
-  def __init__(self, text_widget):
-    self.text_widget = text_widget
-    self.is_enabled = False
-    self.tags = {
-      "open_tag": {"pattern": r'<[\w:]+(?=[^>]*(>|/>))', "color": "#FF6F00"},
-      "close_tag": {"pattern": r'</[\w:]+>', "color": "#555555"},
-      "special_char": {
-          "pattern": r'[<>=/?":]|bpmn|xml|xmlns|bpmndi|dc|di',
-          "color": "#555555"},
-      "attr_name": {"pattern": r'\w+(?=\s*=)', "color": "#1DA1F2"},
-      "attr_value": {"pattern": r'"[^"]+"', "color": "#7ddba3"}}
-    self.setup_tags()
+    def __init__(self, text_widget):
+        self.text_widget = text_widget
+        self.is_enabled = False
+        self.tags = {
+            "open_tag": {"pattern": r'<[\w:]+(?=[^>]*(>|/>))',
+                         "color": "#FF6F00"},
+            "close_tag": {"pattern": r'</[\w:]+>', "color": "#555555"},
+            "special_char": {
+                "pattern": r'[<>=/?":]|bpmn|xml|xmlns|bpmndi|dc|di',
+                "color": "#555555"},
+            "attr_name": {"pattern": r'\w+(?=\s*=)', "color": "#1DA1F2"},
+            "attr_value": {"pattern": r'"[^"]+"', "color": "#7ddba3"}}
+        self.setup_tags()
 
-  def setup_tags(self):
-    for tag_type, config in self.tags.items():
-      self.text_widget.tag_configure(tag_type, foreground=config["color"])
+    def setup_tags(self):
+        for tag_type, config in self.tags.items():
+            self.text_widget.tag_configure(tag_type,
+                                           foreground=config["color"])
 
-  def convert_to_tkindex(self, position):
-    widget = self.text_widget
-    cursor_position = widget.index(f"1.0+{position}c")
-    return cursor_position
+    def convert_to_tkindex(self, position):
+        widget = self.text_widget
+        cursor_position = widget.index(f"1.0+{position}c")
+        return cursor_position
 
-  def highlight(self):
-    if not self.is_enabled:
-      return
-    content = self.text_widget.get("1.0", tk.END)
-    for tag_type, config in self.tags.items():
-      matches = [(m.start(), m.end()) for m in
-                 re.finditer(config['pattern'], content)]
-      for start, end in matches:
-        char_start = self.convert_to_tkindex(start)
-        char_end = self.convert_to_tkindex(end)
-        self.text_widget.tag_add(tag_type, char_start, char_end)
+    def highlight(self):
+        if not self.is_enabled:
+            return
+        content = self.text_widget.get("1.0", tk.END)
+        for tag_type, config in self.tags.items():
+            matches = [(m.start(), m.end()) for m in
+                       re.finditer(config['pattern'], content)]
+            for start, end in matches:
+                char_start = self.convert_to_tkindex(start)
+                char_end = self.convert_to_tkindex(end)
+                self.text_widget.tag_add(tag_type, char_start, char_end)
 
 
 if __name__ == '__main__':
-  app = BpmnDiEditorGui()
-  app.mainloop()
+    app = BpmnDiEditorGui()
+    app.mainloop()
+
+

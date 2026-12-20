@@ -1,4 +1,10 @@
-"""Адаптер над прототипом bpmn-di-generator.py: пошаговый прогон + сцены."""
+"""Адаптер над прототипом bpmn-di-generator.py: шаг 1 по структурам.
+
+Прототип реализует новый алгоритм (шаги 1–8); для иллюстрации шага 1 нужны
+ветки (assign_branches) и шаги (assign_steps) каждой структуры — процесса и
+подпроцессов. StepRun вызывает эти функции прототипа и раскладывает
+результат по словарям узлов (branch / col) для step1_gif.
+"""
 import importlib.util
 import os
 
@@ -18,99 +24,49 @@ def load_prototype():
     return mod
 
 
-def _snapshot(gen):
-    return {
-        'elems': {k: dict(v) for k, v in gen.elem_params.items()},
-        'edges': {k: {'waypoints': [tuple(p) for p in v['waypoints']],
-                      'label': v.get('label')}
-                  for k, v in gen.edges_params.items()},
-    }
-
-
-def _make_instrumented_class(mod):
-    class Instrumented(mod.BpmnLayoutGenerator):
-        def __init__(self):
-            super().__init__()
-            self.opt_steps = []
-
-        def _shift_elements(self, idx, axis):
-            before = _snapshot(self)
-            res = super()._shift_elements(idx, axis)
-            after = _snapshot(self)
-            self.opt_steps.append({
-                'idx': idx, 'axis': axis, 'next': res,
-                'before': before, 'after': after,
-            })
-            return res
-
-    return Instrumented
-
-
 class StepRun:
-    """Прототип, запущенный по шагам с доступом к промежуточным состояниям."""
+    """Прототип, запущенный по шагам: ветки и шаги каждой структуры.
+
+    structures() отдаёт словари узлов {id: {'id', 'tag', 'branch', 'col'}}
+    в порядке: процесс, затем подпроцессы (в порядке XML, с вложенными).
+    """
 
     def __init__(self, bpmn_path):
         self.bpmn_path = bpmn_path
         self.mod = load_prototype()
         with open(bpmn_path, 'r', encoding='utf-8') as f:
             self.source_xml = f.read()
-        self.diagram = Diagram(xml_text=self.source_xml)
+        self.diagram = Diagram(xml_text=self.source_xml)   # модель bmlab
+        self.pdiagram = self.mod.Diagram(xml_text=self.source_xml)
+        self._structs = []
+        self._elems = []
+        self._collect(None)
 
-        # файл читаем сами в UTF-8: прототип открывает путь без encoding,
-        # на Windows это cp1251 и кириллица в именах ломается
-        mgr = self.mod.BpmnXmlManager(None)
-        mgr.set_input_xml(self.source_xml)
-        mgr.collect_sizes()
-        self.mgr = mgr
-        self.process_repr = mgr.extract_process_dict_repr()
-
-        self.gen = _make_instrumented_class(self.mod)()
-        self.gen.repr = list(self.process_repr.values())[0]['children']
-        self.gen.sizes = mgr.sizes_dict
+    def _collect(self, sp_id):
+        elems = self.mod.structure_elements(self.pdiagram, sp_id)
+        st = {}
+        for eid in elems:
+            st[eid] = {'id': eid, 'tag': self.pdiagram.nodes[eid]['tag']}
+        self._structs.append(st)
+        self._elems.append(elems)
+        for eid in elems:
+            if self.pdiagram.nodes[eid]['tag'] == 'subProcess':
+                self._collect(eid)
 
     def structures(self):
-        """Структуры прототипа: процесс и подпроцессы."""
-        yield self.gen.repr
-        for sp in self.gen.subprocesses:
-            yield sp
+        """Структуры: процесс и подпроцессы."""
+        for st in self._structs:
+            yield st
 
     # --- шаги алгоритма ---
     def pass_branches(self):
-        self.gen.call_process_handler('add_structure_attrs')
+        for st, elems in zip(self._structs, self._elems):
+            for eid, num in self.mod.assign_branches(
+                    self.pdiagram, elems).items():
+                st[eid]['branch'] = num
 
     def pass_columns(self):
-        self.gen.call_process_handler('calc_grid_structure')
-
-    def pass_grid(self):
-        self.gen.calc_grid_sizes()
-
-    def pass_coords(self):
-        self.gen.call_process_handler('calc_elems_coords')
-
-    def pass_edges(self):
-        self.gen.call_process_handler('calc_edges')
-
-    def pass_optimize(self):
-        self.gen.optimize_layout()
-
-    def pass_pool(self):
-        self.gen.update_pool()
-
-    def to_di_xml(self):
-        return self.mgr.generate_di_layer_xml(
-            {**self.gen.elem_params, **self.gen.edges_params})
-
-    def di_xml(self, elems=None, edges=None):
-        """DI-слой исходника с подменённой геометрией из переданных словарей."""
-        self.mgr.set_input_xml(self.source_xml)
-        payload = {}
-        if elems is not None:
-            payload.update(elems)
-        if edges is not None:
-            payload.update(edges)
-        return self.mgr.generate_di_layer_xml(payload)
-
-    def lane_shape_ids(self):
-        """id фигур дорожек/пула (их прячем, пока раскладка не готова)."""
-        ids = list(self.diagram.di_lanes.keys())
-        return ids
+        for st, elems in zip(self._structs, self._elems):
+            for eid, num in self.mod.assign_steps(
+                    self.pdiagram, elems).items():
+                st[eid]['col'] = num
