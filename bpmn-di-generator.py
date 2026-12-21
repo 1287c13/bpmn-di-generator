@@ -48,8 +48,12 @@ ARTIFACT_LABEL_GAP = 4.0  # зазор между фигурой объекта 
 # помещается в рамку сноски)
 ANNOT_CHAR_W = 6.5
 ANNOT_LINE_H = 14.4
+# активности с именем ВНУТРИ фигуры (все подтипы Task по спецификации BPMN +
+# callActivity; у подпроцессов/transaction/adHocSubProcess имя — в полосе
+# заголовка, её считает subprocess_size, см. CONTAINER_TAGS)
 TEXT_INSIDE_TAGS = {'task', 'userTask', 'serviceTask', 'scriptTask',
-                    'manualTask', 'sendTask', 'receiveTask', 'callActivity'}
+                    'businessRuleTask', 'manualTask', 'sendTask',
+                    'receiveTask', 'callActivity'}
 
 # --- шаг 4: линии тока -----------------------------------------------------
 VISUAL_INDENT = 12.5    # v прототипа (поле ячейки); подпись first + (v/2, v/2)
@@ -106,12 +110,25 @@ NS = {
     'di': 'http://www.omg.org/spec/DD/20100524/DI',
 }
 
+# подпроцессы-контейнеры BPMN (SubProcess и его подтипы AdHocSubProcess,
+# Transaction): внутри — своя структура процесса (как у subProcess),
+# разбирается и раскладывается рекурсивно
+CONTAINER_TAGS = {'subProcess', 'transaction', 'adHocSubProcess'}
+
+# FlowNode BPMN 2.0 — полный список тегов по спецификации (Activity + Event +
+# Gateway; сверено с дескриптором bpmn-moddle 17.11.1: Task — task, userTask,
+# serviceTask, scriptTask, businessRuleTask, manualTask, sendTask,
+# receiveTask; Activity — + callActivity, subProcess, transaction,
+# adHocSubProcess; Event — startEvent, endEvent, intermediateCatchEvent,
+# intermediateThrowEvent, boundaryEvent, implicitThrowEvent; Gateway —
+# exclusive, parallel, inclusive, eventBased, complex)
 FLOW_NODE_TAGS = {
     'startEvent', 'endEvent', 'task', 'userTask', 'serviceTask', 'scriptTask',
-    'manualTask', 'sendTask', 'receiveTask', 'subProcess', 'callActivity',
+    'businessRuleTask', 'manualTask', 'sendTask', 'receiveTask',
+    'callActivity', 'subProcess', 'transaction', 'adHocSubProcess',
     'exclusiveGateway', 'parallelGateway', 'inclusiveGateway',
     'eventBasedGateway', 'complexGateway', 'intermediateCatchEvent',
-    'intermediateThrowEvent', 'boundaryEvent',
+    'intermediateThrowEvent', 'boundaryEvent', 'implicitThrowEvent',
 }
 
 
@@ -164,7 +181,7 @@ class Diagram:
                         'incoming': _flow_refs(child, 'incoming'),
                         'outgoing': _flow_refs(child, 'outgoing'),
                     }
-                    if tag == 'subProcess':
+                    if tag in CONTAINER_TAGS:
                         walk(child, nid)
                 elif tag == 'sequenceFlow':
                     fid = child.get('id')
@@ -388,9 +405,10 @@ def element_size(diagram, eid):
     (рядом с элементом, первая свободная сторона), а стрелки шага 4
     цепляются к серединам сторон формы — габарит равен форме.
 
-    Подпроцесс: оценка размера рекурсивно вызывает раскладку его структуры
-    (layout_structure — та же функция, из которой сюда и пришли): размер
-    подпроцесса — габарит содержимого его раскладки плюс рамка
+    Подпроцесс-контейнер (subProcess, transaction, adHocSubProcess —
+    CONTAINER_TAGS): оценка размера рекурсивно вызывает раскладку его
+    структуры (layout_structure — та же функция, из которой сюда и пришли):
+    размер подпроцесса — габарит содержимого его раскладки плюс рамка
     (subprocess_size); сама раскладка возвращается в 'layout' и потом
     встаёт внутренностями в бокс подпроцесса (build_di_layer).
 
@@ -402,7 +420,7 @@ def element_size(diagram, eid):
     У событий и шлюзов имя — внешняя подпись (её ставит шаг 7), их размер —
     форма из DI; подписи стрелок в расчёт не входят.
     """
-    if diagram.nodes[eid]['tag'] == 'subProcess':
+    if diagram.nodes[eid]['tag'] in CONTAINER_TAGS:
         child = layout_structure(diagram, eid)       # рекурсия: стек вызовов
         size = subprocess_size(child['geom'])
         size['layout'] = child
