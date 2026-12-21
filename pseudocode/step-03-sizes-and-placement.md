@@ -47,23 +47,29 @@
 для его структуры (стек вызовов растёт сам собой — первыми раскладываются
 самые вложенные подпроцессы): габарит содержимого плюс рамка
 (`SUBPROCESS_PAD = 20` слева/справа/снизу и полоса имени
-`SUBPROCESS_HEADER = 2·OFFSET + LINE_H = 33.92` сверху). Внутренности
+`SUBPROCESS_HEADER = 2·OFFSET + LINE_H = 33.2` сверху). Внутренности
 подпроцесса встают в его бокс с теми же отступами (шаг 8, `build_di_layer`).
+Пустая структура (подпроцесс без внутренних элементов) — законный случай:
+раскладка пуста, `content_bbox` = 0×0 (в начале координат), размер — сама
+рамка: `2·SUBPROCESS_PAD × (SUBPROCESS_HEADER + SUBPROCESS_PAD)` = 40 × 53.2;
+шаги 3–8 над пустым набором элементов ничего не делают.
 
 ```text
 TEXT_INSIDE_TAGS := {task, userTask, serviceTask, scriptTask, manualTask,
-                     sendTask, receiveTask, callActivity}
+                     businessRuleTask, sendTask, receiveTask, callActivity}
 TEXT_PAD = 10 ; ARTIFACT_TEXT_PAD = 8 ; ARTIFACT_LABEL_GAP = 4
 
 element_size(e):
-    если e — подпроцесс:                          # рекурсия раскладки
+    если e — подпроцесс-контейнер:                # subProcess/transaction/
+        #                                         # adHocSubProcess — рекурсия
         child := layout_structure(структура подпроцесса)
         #   та же функция (шаги 1–8), из которой сюда пришли: стек вызовов
         #   растёт сам собой — первыми раскладываются самые вложенные
         (x0, y0, x1, y1) := content_bbox(child.geom)   # боксы+артефакты+подписи
+        #   пустая структура (подпроцесс без элементов): bbox = (0, 0, 0, 0)
         w := (x1 − x0) + 2·SUBPROCESS_PAD               # SUBPROCESS_PAD = 20
         h := (y1 − y0) + SUBPROCESS_HEADER + SUBPROCESS_PAD
-        #   SUBPROCESS_HEADER = 2·OFFSET + LINE_H = 33.92 — полоса имени
+        #   SUBPROCESS_HEADER = 2·OFFSET + LINE_H = 33.2 — полоса имени
         вернуть {w, h, shape := {0, 0, w, h}, label := None, layout := child}
     форма := BPMNShape / dc:Bounds               # исходная форма из DI
     (w_e, h_e) := (ширина формы, высота формы)

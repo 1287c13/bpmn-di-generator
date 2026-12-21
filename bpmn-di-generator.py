@@ -90,7 +90,7 @@ MAX_ROUNDS = 25         # предохранитель внешнего цикл
 
 # --- подпроцесс: рекурсивная раскладка (шаг 3) -----------------------------
 SUBPROCESS_PAD = 20.0                    # поле рамки: слева, справа, снизу
-SUBPROCESS_HEADER = 2 * OFFSET + LINE_H  # полоса имени сверху (33.92)
+SUBPROCESS_HEADER = 2 * OFFSET + LINE_H  # полоса имени сверху (33.2)
 
 # --- прочее -----------------------------------------------------------------
 EPS = 1e-6              # порог сравнения координат
@@ -727,10 +727,13 @@ def build_network(diagram, sp_id=None):
             'xml_idx': xml_idx,
             'layout': size.get('layout'),       # раскладка структуры подпроцесса
         })
-    n_branches = max(it['branch'] for it in items)
-    n_steps = max(it['step'] for it in items)
+    # пустая структура (процесс/подпроцесс без элементов) — законный случай:
+    # сетка без столбцов и строк, шаги 3–8 над пустым набором ничего не делают
+    n_branches = max((it['branch'] for it in items), default=0)
+    n_steps = max((it['step'] for it in items), default=0)
     if sp_id is None:
-        n_roles = len(diagram.lanes) or max(it['role'] for it in items)
+        n_roles = len(diagram.lanes) or max((it['role'] for it in items),
+                                            default=0)
     else:                       # структура подпроцесса — одна роль
         n_roles = 1
     return Grid(n_steps, n_branches, n_roles), items
@@ -2436,9 +2439,9 @@ def label_geo(boxes, flows, msg_flows, assoc, places):
     arts = [(pl['x'], pl['y'], pl['art']['w'], pl['art']['h'])
             for pls in places.values() for pl in pls]
     W = max([b[0] + b[2] for b in boxes.values()]
-            + [a[0] + a[2] for a in arts])
+            + [a[0] + a[2] for a in arts], default=0.0)   # пустая структура
     H = max([b[1] + b[3] for b in boxes.values()]
-            + [a[1] + a[3] for a in arts])
+            + [a[1] + a[3] for a in arts], default=0.0)
     return {'boxes': boxes, 'flows': flows, 'msg_flows': msg_flows,
             'assoc': assoc, 'places': places, 'segs': segs, 'arts': arts,
             'W': W, 'H': H}
@@ -2612,7 +2615,8 @@ def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
 
 def content_bbox(geom):
     """Габарит содержимого раскладки (x0, y0, x1, y1): боксы, артефакты,
-    подписи."""
+    подписи. Пустая раскладка (пустая структура) — габарит 0×0 в начале
+    координат."""
     xs0, ys0, xs1, ys1 = 1e18, 1e18, -1e18, -1e18
     for b in geom['boxes'].values():
         xs0, ys0 = min(xs0, b[0]), min(ys0, b[1])
@@ -2627,6 +2631,8 @@ def content_bbox(geom):
         r = lab['rect']
         xs0, ys0 = min(xs0, r[0]), min(ys0, r[1])
         xs1, ys1 = max(xs1, r[0] + r[2]), max(ys1, r[1] + r[3])
+    if xs1 < xs0:                        # содержимого нет — пустая структура
+        return 0.0, 0.0, 0.0, 0.0
     return xs0, ys0, xs1, ys1
 
 
@@ -2636,6 +2642,8 @@ def subprocess_size(geom):
     Габарит содержимого внутренней раскладки плюс рамка: поле
     SUBPROCESS_PAD слева, справа и снизу и полоса имени SUBPROCESS_HEADER
     сверху (имя подпроцесса рисуется внутри фигуры, у верхнего края).
+    Пустая структура — габарит содержимого 0×0, размер — сама рамка
+    (2·SUBPROCESS_PAD × SUBPROCESS_HEADER + SUBPROCESS_PAD = 40 × 53.2).
     """
     x0, y0, x1, y1 = content_bbox(geom)
     w = (x1 - x0) + 2 * SUBPROCESS_PAD
