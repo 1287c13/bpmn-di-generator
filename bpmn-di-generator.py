@@ -181,6 +181,17 @@ class Diagram:
                         'incoming': _flow_refs(child, 'incoming'),
                         'outgoing': _flow_refs(child, 'outgoing'),
                     }
+                    if tag == 'boundaryEvent':
+                        # хозяин граничного события (attachedToRef)
+                        self.nodes[nid]['attached'] = \
+                            child.get('attachedToRef')
+                    if tag in ('intermediateCatchEvent',
+                               'intermediateThrowEvent'):
+                        # link-событие: имя linkEventDefinition — ключ
+                        # связывания throw → catch (шаг 1)
+                        link = child.find('bpmn:linkEventDefinition', NS)
+                        if link is not None:
+                            self.nodes[nid]['link'] = link.get('name') or ''
                     if tag in CONTAINER_TAGS:
                         walk(child, nid)
                 elif tag == 'sequenceFlow':
@@ -316,18 +327,69 @@ def structure_elements(diagram, sp_id=None):
     return [nid for nid, n in diagram.nodes.items() if n['parent'] == sp_id]
 
 
-def _start_events(diagram, elems):
-    return [e for e in elems if diagram.nodes[e]['tag'] == 'startEvent']
+def link_pairs(diagram, elems):
+    """Пары link-событий структуры по имени linkEventDefinition: {throw: catch}.
+
+    BPMN: link throw передаёт управление link catch с тем же именем —
+    ловящая ссылка «ловит» генерирующую; для обхода шага 1 это продолжение
+    ветки, как исходящая связь (шаг +1). Одноимённые — первые в порядке XML.
+    """
+    throws, catches = {}, {}
+    for eid in elems:
+        node = diagram.nodes[eid]
+        name = node.get('link')
+        if not name:
+            continue
+        if node['tag'] == 'intermediateThrowEvent':
+            throws.setdefault(name, eid)
+        elif node['tag'] == 'intermediateCatchEvent':
+            catches.setdefault(name, eid)
+    return {t: catches[n] for n, t in throws.items() if n in catches}
+
+
+def boundary_children(diagram, eid, elems):
+    """Граничные события, прикреплённые к элементу eid (attachedToRef)."""
+    return [e for e in elems
+            if diagram.nodes[e]['tag'] == 'boundaryEvent'
+            and diagram.nodes[e].get('attached') == eid]
+
+
+def _root_elements(diagram, elems):
+    """Корни обхода шага 1 — элементы без входящих связей (стартовые события
+    и прочие начала веток: компенсация, end без входа, event subprocess,
+    link catch без пары). Не корни: boundary — ветка своего хозяина (связка
+    «хозяин + boundary» делит поток на две ветки, как шлюз); link catch с
+    парой — продолжение link throw (ловит генерирующую).
+    """
+    pairs = link_pairs(diagram, elems)
+    caught = set(pairs.values())
+    hosts = set(elems)
+    out = []
+    for eid in elems:
+        node = diagram.nodes[eid]
+        if node['tag'] == 'boundaryEvent' and node.get('attached') in hosts:
+            continue
+        if eid in caught:
+            continue
+        if incoming(diagram, eid):
+            continue
+        out.append(eid)
+    return out
 
 
 def assign_branches(diagram, elems):
     """Ветки — обход со стеком (LIFO); псевдокод шага 1a.
 
+    Корни обхода — элементы без входящих связей (`_root_elements`).
     Первая исходящая связь продолжает ветку элемента, остальные
     откладываются в стек и получают следующий номер после конца цепочки
     (стек разбирается с конца). Уже размеченный узел (слияние) остаётся
     в своей ветке; цепочка идёт сквозь него.
+    Link throw → link catch (по имени linkEventDefinition) — продолжение
+    ветки, как исходящая связь. Граничное событие — отложенная ветка своего
+    хозяина (связка «хозяин + boundary» делит поток на две ветки, как шлюз).
     """
+    pairs = link_pairs(diagram, elems)
     branch = {}
     stack = []
 
@@ -335,16 +397,19 @@ def assign_branches(diagram, elems):
         cur = e
         while True:
             tg = outgoing(diagram, cur)
+            if cur in pairs:
+                tg = tg + [pairs[cur]]   # link throw → catch: продолжение
+            stack.extend(tg[1:])        # остальные — отложенные начала ветвей
+            stack.extend(boundary_children(diagram, cur, elems))
             if not tg:
                 return
-            stack.extend(tg[1:])        # остальные — отложенные начала ветвей
             nxt = tg[0]                 # первая связь — продолжение ветки
             if nxt not in branch:
                 branch[nxt] = num
             cur = nxt                   # уже размеченный идём насквозь
 
     counter = 0
-    for s in _start_events(diagram, elems):
+    for s in _root_elements(diagram, elems):
         if s not in branch:
             counter += 1
             branch[s] = counter
@@ -361,10 +426,31 @@ def assign_branches(diagram, elems):
 def assign_steps(diagram, elems):
     """Шаги — волна в ширину, слияние ждёт все входы; псевдокод шага 1b.
 
-    Стартовые события — шаг 1; шаг элемента — 1 + максимум по входам.
+    Корни — элементы без входящих связей (`_root_elements`): шаг 1; шаг
+    элемента — 1 + максимум по входам. Виртуальные входы: у link catch —
+    link throw пары (продолжение, шаг +1); у boundary — его хозяин
+    (attachedToRef): шаг boundary — шаг хозяина + 1.
     """
+    pairs = link_pairs(diagram, elems)
+    back = {c: t for t, c in pairs.items()}
+
+    def sources(e):
+        src = incoming(diagram, e)
+        if e in back:                   # link catch ловит link throw
+            src = src + [back[e]]
+        host = diagram.nodes[e].get('attached')
+        if host:                        # хозяин граничного события
+            src = src + [host]
+        return src
+
+    def targets(e):
+        tg = outgoing(diagram, e)
+        if e in pairs:                  # link throw → catch
+            tg = tg + [pairs[e]]
+        return tg + boundary_children(diagram, e, elems)
+
     step = {}
-    wave = list(_start_events(diagram, elems))
+    wave = list(_root_elements(diagram, elems))
     delayed = []
     k = 1
     while wave:
@@ -372,21 +458,21 @@ def assign_steps(diagram, elems):
         for e in wave:
             if e in step:
                 continue
-            src = incoming(diagram, e)
+            src = sources(e)
             if len(src) < 2:            # старт или обычное продолжение
                 step[e] = k
-                next_wave.extend(outgoing(diagram, e))
+                next_wave.extend(targets(e))
             elif e not in delayed:      # слияние — ждём все входы
                 delayed.append(e)
         for e in list(delayed):         # в порядке добавления в очередь
             if e in step:
                 delayed.remove(e)
                 continue
-            src = incoming(diagram, e)
+            src = sources(e)
             if all(s in step for s in src) and \
                     not any(step.get(s) == k for s in src):
                 step[e] = k
-                next_wave.extend(outgoing(diagram, e))
+                next_wave.extend(targets(e))
                 delayed.remove(e)
         wave = next_wave
         k += 1
@@ -449,11 +535,15 @@ def assign_roles(diagram, elems, branch):
 
     База — дорожка laneSet, в которой элемент перечислен (flowNodeRef).
     События и шлюзы переназначаются: если ветка элемента совпадает с
-    веткой ПЕРВОГО входящего источника (<bpmn:incoming> в порядке XML),
-    роль = роль этого источника (из кэша — если источник сам переназначен,
-    — иначе его дорожка laneSet); значение кэшируется и передаётся дальше
-    по цепочке. Иначе — своя дорожка laneSet. Обход — в порядке XML.
+    веткой ПЕРВОГО входящего источника (<bpmn:incoming> в порядке XML;
+    затем виртуальные — link throw пары «ловит генерирующую» и хозяин
+    boundary), роль = роль этого источника (из кэша — если источник сам
+    переназначен, — иначе его дорожка laneSet); значение кэшируется и
+    передаётся дальше по цепочке. Иначе — своя дорожка laneSet. Обход — в
+    порядке XML.
     """
+    pairs = link_pairs(diagram, elems)
+    back = {c: t for t, c in pairs.items()}
     cache = {}
     roles = {}
     for eid in elems:                      # порядок XML
@@ -463,6 +553,11 @@ def assign_roles(diagram, elems, branch):
         if 'Event' in node['tag'] or 'Gateway' in node['tag']:
             srcs = [diagram.flows[f]['source'] for f in node['incoming']
                     if f in diagram.flows]
+            if eid in back:                # link catch ← link throw пары
+                srcs.append(back[eid])
+            host = node.get('attached')
+            if host:                       # boundary ← его хозяин
+                srcs.append(host)
             if srcs and branch.get(eid) is not None \
                     and branch.get(eid) == branch.get(srcs[0]):
                 src_role = cache.get(srcs[0]) or role_of(diagram, srcs[0])
