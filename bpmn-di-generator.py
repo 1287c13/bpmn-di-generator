@@ -37,6 +37,9 @@ ARTIFACT_RING = 10.0    # R — кольцо резерва артефактов
 LINE_BAND = 8.0         # L — полоса резерва линий (над и под элементом)
 ARTIFACT_GAP = 8.0      # G — мин. зазор между артефактом и объектом
 CORRIDOR_MIN = 8.0      # g — пустой коридор (базовый размер ячейки сетки)
+GROUP_PAD = 10.0        # отступ рамки группы от её элементов: рамка группы —
+                        # такой же объект кольца резерва, как артефакт
+                        # (см. Ring.need_frame)
 
 # --- шаг 3: размеры по тексту ------------------------------------------------
 TEXT_PAD = 10.0           # поле вокруг имени задачи внутри фигуры
@@ -98,6 +101,8 @@ MIN_SIZE = CORRIDOR_MIN  # g — пустой коридор (шаг 5)
 POOL_HEADER = 30.0      # ширина шапки пула (полоса Participant слева)
 POOL_PAD = 20.0         # отступ содержимого от линий пула и дорожек
 LANE_GAP = 2 * POOL_PAD  # мин. зазор между содержимым соседних дорожек
+POOL_GAP = 40.0         # зазор между пулами процессов по вертикали
+                        # (пулы идут друг под другом в порядке разметки)
 
 # ============================================================================
 # Модель схемы: разбор BPMN XML — структура процесса и исходный DI-слой
@@ -160,9 +165,12 @@ class Diagram:
         self.nodes = {}
         self.flows = {}
         self.message_flows = {}
-        self.lanes = []
+        self.processes = []
+        self.lanes_by_process = {}
         self.associations = {}
         self.artifacts = {}
+        self.groups = {}
+        self.category_values = {}
         self.di_shapes = {}
         self.di_lanes = {}
         self.di_edges = {}
@@ -171,64 +179,113 @@ class Diagram:
         self._parse_collaboration(root)
         self._parse_message_flows(root)
         self._parse_participants(root)
+        self._parse_groups(root)
         self._parse_di(root)
         self._order_lanes()
 
     def _parse_process(self, root):
-        process = root.find('bpmn:process', NS)
-        if process is None:
+        """Все <bpmn:process> в порядке XML — каждый своей структурой.
+
+        Процессов на схеме может быть сколько угодно: каждый раскладывается
+        своим прогоном (как подпроцесс — «своя структура»), в порядке XML.
+        У узлов верхнего уровня parent — None, `process` — id процесса;
+        дорожки — свои у каждого процесса (`lanes_by_process`).
+        """
+        procs = root.findall('bpmn:process', NS)
+        if not procs:
             raise ValueError('no <bpmn:process> in file')
-        self.process_id = process.get('id')
+        self.processes = []
+        self.lanes_by_process = {}
+        for process in procs:
+            pid = process.get('id')
+            self.processes.append(pid)
+            lanes = []
 
-        def walk(node, parent_id):
-            for child in node:
-                tag = _local(child.tag)
-                if tag in FLOW_NODE_TAGS:
-                    nid = child.get('id')
-                    self.nodes[nid] = {
-                        'id': nid, 'tag': tag,
-                        'name': child.get('name') or '',
-                        'parent': parent_id,
-                        'incoming': _flow_refs(child, 'incoming'),
-                        'outgoing': _flow_refs(child, 'outgoing'),
-                    }
-                    if tag == 'boundaryEvent':
-                        # хозяин граничного события (attachedToRef)
-                        self.nodes[nid]['attached'] = \
-                            child.get('attachedToRef')
-                    if tag in ('intermediateCatchEvent',
-                               'intermediateThrowEvent'):
-                        # link-событие: имя linkEventDefinition — ключ
-                        # связывания throw → catch (шаг 1)
-                        link = child.find('bpmn:linkEventDefinition', NS)
-                        if link is not None:
-                            self.nodes[nid]['link'] = link.get('name') or ''
-                    self._parse_data_associations(child, nid)
-                    if tag in CONTAINER_TAGS:
-                        walk(child, nid)
-                elif tag == 'sequenceFlow':
-                    fid = child.get('id')
-                    self.flows[fid] = {
-                        'id': fid,
-                        'name': child.get('name') or '',
-                        'source': child.get('sourceRef'),
-                        'target': child.get('targetRef'),
-                    }
-                elif tag == 'association' or tag in ARTIFACT_TAGS:
-                    self._parse_artifact(child)
-                elif tag == 'laneSet':
-                    for lane in child.findall('bpmn:lane', NS):
-                        refs = [r.text.strip()
-                                for r in lane.findall('bpmn:flowNodeRef', NS)
-                                if r.text]
-                        self.lanes.append({
-                            'id': lane.get('id'),
-                            'name': lane.get('name') or '',
-                            'nodes': refs,
-                        })
+            def walk(node, parent_id):
+                for child in node:
+                    tag = _local(child.tag)
+                    if tag in FLOW_NODE_TAGS:
+                        nid = child.get('id')
+                        self.nodes[nid] = {
+                            'id': nid, 'tag': tag,
+                            'name': child.get('name') or '',
+                            'parent': parent_id,
+                            'process': pid,
+                            'incoming': _flow_refs(child, 'incoming'),
+                            'outgoing': _flow_refs(child, 'outgoing'),
+                        }
+                        cats = [r.text.strip() for r in child.findall(
+                            'bpmn:categoryValueRef', NS) if r.text]
+                        if cats:            # членство в группах (шаг 3)
+                            self.nodes[nid]['categories'] = cats
+                        if tag == 'boundaryEvent':
+                            # хозяин граничного события (attachedToRef)
+                            self.nodes[nid]['attached'] = \
+                                child.get('attachedToRef')
+                        if tag in ('intermediateCatchEvent',
+                                   'intermediateThrowEvent'):
+                            # link-событие: имя linkEventDefinition — ключ
+                            # связывания throw → catch (шаг 1)
+                            link = child.find('bpmn:linkEventDefinition', NS)
+                            if link is not None:
+                                self.nodes[nid]['link'] = \
+                                    link.get('name') or ''
+                        self._parse_data_associations(child, nid)
+                        if tag in CONTAINER_TAGS:
+                            walk(child, nid)
+                    elif tag == 'sequenceFlow':
+                        fid = child.get('id')
+                        self.flows[fid] = {
+                            'id': fid,
+                            'name': child.get('name') or '',
+                            'source': child.get('sourceRef'),
+                            'target': child.get('targetRef'),
+                        }
+                    elif tag == 'association' or tag in ARTIFACT_TAGS:
+                        self._parse_artifact(child)
+                    elif tag == 'laneSet':
+                        for lane in child.findall('bpmn:lane', NS):
+                            refs = [r.text.strip() for r in lane.findall(
+                                'bpmn:flowNodeRef', NS) if r.text]
+                            lanes.append({
+                                'id': lane.get('id'),
+                                'name': lane.get('name') or '',
+                                'nodes': refs,
+                            })
 
-        walk(process, None)
-        self.lane_ids = {lane['id'] for lane in self.lanes}
+            walk(process, None)
+            self.lanes_by_process[pid] = lanes
+        self.process_id = self.processes[0]   # первый процесс (по умолчанию)
+        self.lane_ids = {lane['id']
+                         for lanes in self.lanes_by_process.values()
+                         for lane in lanes}
+
+    def _parse_groups(self, root):
+        """Группы и категории: <bpmn:categoryValue id value> и
+        <bpmn:group id categoryValueRef> (в процессе и в collaboration).
+
+        Группа захватывает свои элементы — узлы с тем же
+        <bpmn:categoryValueRef> (`node['categories']`); имя группы — значение
+        категории. Рамка группы — объект кольца резерва (шаг 3, Ring).
+        """
+        for el in root.iter():
+            tag = _local(el.tag)
+            if tag == 'categoryValue':
+                cid = el.get('id')
+                if cid:
+                    self.category_values[cid] = el.get('value') or ''
+            elif tag == 'group':
+                gid = el.get('id')
+                if gid is None:
+                    continue
+                self.groups[gid] = {
+                    'id': gid,
+                    'category': el.get('categoryValueRef'),
+                    'name': el.get('name') or '',
+                }
+        for g in self.groups.values():
+            if not g['name']:
+                g['name'] = self.category_values.get(g['category'], '')
 
     def _parse_artifact(self, child):
         """Артефакт (`ARTIFACT_TAGS`) или ассоциация → запись в модель.
@@ -385,30 +442,33 @@ class Diagram:
         <bpmn:lane> в laneSet произволен (экспортёр вправе перечислить дорожки
         снизу вверх), поэтому дорожки упорядочиваются по y фигуры дорожки в DI
         (устойчиво: при равных y — порядок laneSet). Геометрии дорожек в DI
-        нет — остаётся порядок laneSet. После сортировки пересобирается
-        индекс «узел → дорожка».
+        нет — остаётся порядок laneSet. Порядок — свой у каждого процесса
+        (роли считаются per-процесс); после сортировки пересобирается индекс
+        «узел → дорожка» (номер дорожки внутри своего процесса).
         """
-        ys = [self.di_lanes.get(lane['id'], {}).get('y')
-              for lane in self.lanes]
-        if len(self.lanes) > 1 and all(y is not None for y in ys):
-            order = sorted(range(len(self.lanes)), key=lambda i: (ys[i], i))
-            self.lanes = [self.lanes[i] for i in order]
         self._node_lane = {}
-        for idx, lane in enumerate(self.lanes):
-            for nid in lane['nodes']:
-                self._node_lane[nid] = idx
+        for pid, lanes in self.lanes_by_process.items():
+            ys = [self.di_lanes.get(lane['id'], {}).get('y') for lane in lanes]
+            if len(lanes) > 1 and all(y is not None for y in ys):
+                order = sorted(range(len(lanes)), key=lambda i: (ys[i], i))
+                lanes = [lanes[i] for i in order]
+                self.lanes_by_process[pid] = lanes
+            for idx, lane in enumerate(lanes):
+                for nid in lane['nodes']:
+                    self._node_lane[nid] = idx
 
-    def pool_participant(self):
-        """Участник (пул) раскладываемого процесса — по processRef в collaboration.
+    def pool_participant(self, process_id=None):
+        """Участник (пул) процесса — по processRef в collaboration.
 
-        В collaboration участников может быть несколько (пулы других процессов
-        и «чёрные ящики» без процесса); рамку пула получает только участник,
-        ссылающийся на раскладываемый процесс (process_id). Нет такого
-        участника — пула в DI не будет, дорожки пишутся как есть.
+        В collaboration участников может быть несколько (по пулу на процесс и
+        «чёрные ящики» без процесса); рамку пула получает участник,
+        ссылающийся на процесс (process_id; по умолчанию — первый процесс).
+        Нет такого участника — пула в DI не будет, дорожки пишутся как есть.
         """
-        for pid, part in self.participants.items():
-            if part.get('processRef') == self.process_id:
-                return pid
+        pid = self.process_id if process_id is None else process_id
+        for part_id, part in self.participants.items():
+            if part.get('processRef') == pid:
+                return part_id
         return None
 
     def lane_index(self, node_id):
@@ -436,11 +496,18 @@ def incoming(diagram, eid):
 
 
 def structure_elements(diagram, sp_id=None):
-    """Элементы структуры: процесс (sp_id=None) или подпроцесс sp_id.
+    """Элементы структуры: процесс (sp_id — id процесса; None — первый
+    процесс) или подпроцесс sp_id.
 
     Порядок — порядок объявления в XML (узлы подпроцесса сюда не попадают:
     у них другой parent, это отдельная структура со своей нумерацией).
+    Узлы верхнего уровня процесса: parent None, process — id процесса.
     """
+    if sp_id is None:
+        sp_id = diagram.processes[0]
+    if sp_id in diagram.processes:
+        return [nid for nid, n in diagram.nodes.items()
+                if n['parent'] is None and n['process'] == sp_id]
     return [nid for nid, n in diagram.nodes.items() if n['parent'] == sp_id]
 
 
@@ -761,6 +828,186 @@ def element_artifacts(diagram, elems):
     return out
 
 
+def element_groups(diagram, elems):
+    """Группы структуры: {id элемента: [группа, ...]}.
+
+    Группа (`<bpmn:group categoryValueRef=...>`) захватывает все свои
+    элементы — узлы структуры с тем же `<bpmn:categoryValueRef>`
+    (`node['categories']`); имя группы — значение категории
+    (`Diagram.category_values`).
+    """
+    by_cat = {}
+    for g in diagram.groups.values():
+        by_cat.setdefault(g.get('category'), []).append(g)
+    out = {}
+    for eid in elems:
+        cats = diagram.nodes[eid].get('categories') or ()
+        gs = [g for c in cats for g in by_cat.get(c, ())]
+        if gs:
+            out[eid] = gs
+    return out
+
+
+def group_frames(items, boxes):
+    """Рамки групп: габарит элементов группы плюс GROUP_PAD по сторонам.
+
+    Группа рисуется поверх схемы, захватывая все свои элементы: рамка —
+    общий габарит боксов её элементов (чистые координаты шага 8),
+    раздвинутый на GROUP_PAD. Кольцо резерва элементов группы под рамку
+    вырастает (Ring.need_frame) — рамка лежит в кольце, а не поверх соседей.
+    Подпись группы — имя категории — плашкой plate_size сверху по центру
+    рамки (как в исходной схеме). Возвращает [{'id', 'x', 'y', 'w', 'h',
+    'label'?}].
+    """
+    bb = {}
+    for it in items:
+        for g in it.get('groups', ()):
+            acc = bb.setdefault(g['id'], {'name': g.get('name', ''),
+                                          'x0': 1e18, 'y0': 1e18,
+                                          'x1': -1e18, 'y1': -1e18})
+            b = boxes[it['id']]
+            acc['x0'] = min(acc['x0'], b[0])
+            acc['y0'] = min(acc['y0'], b[1])
+            acc['x1'] = max(acc['x1'], b[0] + b[2])
+            acc['y1'] = max(acc['y1'], b[1] + b[3])
+    out = []
+    for gid, acc in bb.items():
+        rect = {'id': gid,
+                'x': acc['x0'] - GROUP_PAD, 'y': acc['y0'] - GROUP_PAD,
+                'w': (acc['x1'] - acc['x0']) + 2 * GROUP_PAD,
+                'h': (acc['y1'] - acc['y0']) + 2 * GROUP_PAD}
+        name = (acc['name'] or '').strip()
+        if name:
+            w, h, _lines = plate_size(name)
+            rect['label'] = {'x': rect['x'] + (rect['w'] - w) / 2.0,
+                             'y': rect['y'], 'w': w, 'h': h}
+        out.append(rect)
+    return out
+
+
+class Ring:
+    """Кольцо резерва ячейки (шаг 2–3) — полоса по периметру ячейки.
+
+    Ячейка слота (шаг 2): резерв элемента в центре, полосы резерва линий L
+    над и под ним, кольцо резерва артефактов R по периметру. В кольце живут
+    «объекты кольца» — всё, что привязано к элементу и лежит вокруг него:
+    артефакты (сноска, объект данных, хранилище данных) и рамки групп.
+    Кольцо у всех объектов элемента одно; его толщина R — максимум
+    требований объектов кольца (`thickness`). Кольца соседних ячеек
+    стыкуются по границам ячеек — кольца ячеек образуют сеть, поэтому
+    обвести (рамкой группы, артефактом) можно что угодно.
+
+    Кольцо задаётся прямоугольником ячейки (x0, y0, w, h) и толщиной r.
+    Полосы кольца — стороны: 'b' (низ), 'r' (право), 't' (верх), 'l' (лево);
+    артефакты встают в нижнюю и правую полосы, развод A14 — по всем.
+    Методы:
+      * thickness(arts, group_pads) — толщина кольца: R_min и требования
+        объектов кольца (`need_artifact`, `need_frame`);
+      * span(band, obj_w, obj_h) — свободный отрезок полосы (вне
+        конфликтных зон: gap = max(L, G) от углов ячейки);
+      * center(band, obj_w, obj_h) — левый верхний угол объекта в центре
+        полосы (развод A14 по полосам кольца);
+      * row(band, objs) — ряд объектов в полосе (по центру свободного
+        отрезка, через gap);
+      * span_need(band, objs, r) — какой длины должна быть ячейка, чтобы
+        ряд объектов влез в полосу (для `required_cell`).
+    """
+
+    GAP = max(LINE_BAND, ARTIFACT_GAP)   # отступ от углов (конфликтных зон)
+
+    def __init__(self, x0, y0, w, h, r):
+        self.x0, self.y0, self.w, self.h = x0, y0, w, h
+        self.r = r
+
+    # --- требования объектов кольца к его толщине -------------------------
+
+    @staticmethod
+    def need_artifact(art):
+        """Кольцо под артефакт: его толщина и зазор G с двух сторон."""
+        return art['thickness'] + 2 * ARTIFACT_GAP
+
+    @staticmethod
+    def need_frame(pad):
+        """Кольцо под рамку группы: отступ рамки от элемента плюс зазор G."""
+        return pad + ARTIFACT_GAP
+
+    @staticmethod
+    def thickness(arts=(), group_pads=()):
+        """Толщина кольца ячейки: R_min и требования объектов кольца."""
+        need = ARTIFACT_RING
+        for art in arts:
+            need = max(need, Ring.need_artifact(art))
+        for pad in group_pads:
+            need = max(need, Ring.need_frame(pad))
+        return need
+
+    # --- геометрия полос кольца -------------------------------------------
+
+    def span(self, band, obj_w, obj_h):
+        """Свободный отрезок полосы (lo, hi) — продольная координата начала
+        объекта obj_w × obj_h вне конфликтных зон (gap от углов ячейки).
+
+        Для 'b'/'t' — по x (ширина объекта), для 'l'/'r' — по y (высота).
+        """
+        if band in ('b', 't'):
+            return (self.x0 + self.r + self.GAP,
+                    self.x0 + self.w - self.r - self.GAP - obj_w)
+        return (self.y0 + self.r + self.GAP,
+                self.y0 + self.h - self.r - self.GAP - obj_h)
+
+    def center(self, band, obj_w, obj_h):
+        """Левый верхний угол объекта obj_w × obj_h в центре полосы."""
+        if band == 'b':
+            return (self.x0 + (self.w - obj_w) / 2.0,
+                    self.y0 + self.h - self.r + (self.r - obj_h) / 2.0)
+        if band == 't':
+            return (self.x0 + (self.w - obj_w) / 2.0,
+                    self.y0 + (self.r - obj_h) / 2.0)
+        if band == 'r':
+            return (self.x0 + self.w - self.r + (self.r - obj_w) / 2.0,
+                    self.y0 + (self.h - obj_h) / 2.0)
+        return (self.x0 + (self.r - obj_w) / 2.0,
+                self.y0 + (self.h - obj_h) / 2.0)            # 'l'
+
+    def row(self, band, objs):
+        """Ряд объектов в полосе: по центру свободного отрезка, через GAP.
+
+        Возвращает [{'art': объект, 'x', 'y'}] — левый верхний угол объекта
+        в координатах ячейки.
+        """
+        out = []
+        if not objs:
+            return out
+        horiz = band in ('b', 't')
+        total = sum(o['w' if horiz else 'h'] for o in objs) \
+            + self.GAP * (len(objs) - 1)
+        lo, hi = self.span(band, 0.0, 0.0)
+        cur = lo + max(0.0, (hi - lo - total) / 2.0)
+        for o in objs:
+            if horiz:
+                y = (self.y0 + self.h - self.r + (self.r - o['h']) / 2.0
+                     if band == 'b' else self.y0 + (self.r - o['h']) / 2.0)
+                out.append({'art': o, 'x': cur, 'y': y})
+                cur += o['w'] + self.GAP
+            else:
+                x = (self.x0 + self.w - self.r + (self.r - o['w']) / 2.0
+                     if band == 'r' else self.x0 + (self.r - o['w']) / 2.0)
+                out.append({'art': o, 'x': x, 'y': cur})
+                cur += o['h'] + self.GAP
+        return out
+
+    @classmethod
+    def span_need(cls, band, objs, r):
+        """Длина ячейки вдоль полосы под ряд объектов: сумма длин +
+        gap·(n+1) + 2·r (по краям — gap до конфликтных зон и толщина кольца).
+        """
+        if not objs:
+            return 0.0
+        horiz = band in ('b', 't')
+        total = sum(o['w' if horiz else 'h'] for o in objs)
+        return total + cls.GAP * (len(objs) + 1) + 2 * r
+
+
 class Grid:
     """Сеть структуры: столбцы (шаг, ветка) × строки (роль, ветка)."""
 
@@ -784,30 +1031,24 @@ class Grid:
 
 
 def required_cell(item):
-    """Требуемый размер ячейки: габарит элемента + резервы + артефакты.
+    """Требуемый размер ячейки: габарит элемента + резервы + объекты кольца.
 
-    Кольцо резерва артефактов R = max(ARTIFACT_RING, толщина привязанных
-    артефактов + 2·ARTIFACT_GAP): артефакт центрируется в полосе кольца
-    и отстоит от резерва элемента и от края ячейки не меньше чем на G.
-    Артефакт лежит вдоль длинной стороны, его длина должна влезть в
-    свободный отрезок кольца вне конфликтных зон (отступ gap = max(L, G)
-    от углов) — поэтому ячейка растёт и под длину артефакта.
-    Артефакты одной полосы лежат рядком через тот же gap (`artifact_rects`),
-    поэтому полоса растёт под сумму их длин и зазоров между ними; для
-    одного артефакта это прежнее правило: длина + 2·ring + 2·gap.
+    Кольцо резерва R — по требованиям объектов кольца (Ring.thickness):
+    артефакт центрируется в полосе кольца и отстоит от резерва элемента и
+    от края ячейки не меньше чем на G; рамка группы — отступ GROUP_PAD от
+    элемента плюс G. Артефакт лежит вдоль длинной стороны, его длина должна
+    влезть в свободный отрезок полосы кольца вне конфликтных зон (отступ
+    gap = max(L, G) от углов) — поэтому ячейка растёт и под длину артефакта
+    (Ring.span_need); объекты одной полосы лежат рядком через тот же gap
+    (`Ring.row`), поэтому полоса растёт под сумму их длин и зазоров.
     """
     ring = item.get('ring', ARTIFACT_RING)
-    gap = max(LINE_BAND, ARTIFACT_GAP)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
     horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
     vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    if horiz:                    # рядок горизонтальных — нижняя полоса
-        w = max(w, sum(a['w'] for a in horiz) + gap * (len(horiz) + 1)
-                + 2 * ring)
-    if vert:                     # рядок вертикальных — правая полоса
-        h = max(h, sum(a['h'] for a in vert) + gap * (len(vert) + 1)
-                + 2 * ring)
+    w = max(w, Ring.span_need('b', horiz, ring))   # рядок в нижней полосе
+    h = max(h, Ring.span_need('r', vert, ring))    # рядок в правой полосе
     return w, h
 
 
@@ -815,19 +1056,28 @@ def build_network(diagram, sp_id=None):
     """Сеть структуры: элементы с позициями (ветка/шаг/роль/размер) и сетка.
 
     Координаты и размеры ячеек пока базовые — сетка получает размеры по
-    мере размещения элементов (place). sp_id=None — процесс, иначе —
-    структура подпроцесса (у неё одна роль: внутренности подпроцесса — вне
-    дорожек laneSet). Размер подпроцесса считает element_size — рекурсивным
-    вызовом раскладки его структуры; она же кладётся в item['layout'].
+    мере размещения элементов (place). sp_id — id процесса (None — первый
+    процесс) или подпроцесс (у подпроцесса одна роль: внутренности
+    подпроцесса — вне дорожек laneSet). Дорожки процесса — свои
+    (`Diagram.lanes_by_process`). Размер подпроцесса считает element_size —
+    рекурсивным вызовом раскладки его структуры; она же кладётся в
+    item['layout'].
+
+    Кольцо резерва ячейки (`ring`) — по требованиям объектов кольца
+    (Ring.thickness): артефакты и рамки групп (item['groups']).
     """
+    if sp_id is None:
+        sp_id = diagram.processes[0]
+    is_process = sp_id in diagram.processes
     elems = structure_elements(diagram, sp_id)
     branch = assign_branches(diagram, elems)
     step = assign_steps(diagram, elems)
-    if sp_id is None:
+    if is_process:
         roles = assign_roles(diagram, elems, branch)
     else:                       # внутренности подпроцесса — одна дорожка
         roles = {eid: 1 for eid in elems}
     artifacts = element_artifacts(diagram, elems)
+    groups = element_groups(diagram, elems)
     items = []
     for xml_idx, eid in enumerate(elems):
         size = element_size(diagram, eid)
@@ -835,10 +1085,8 @@ def build_network(diagram, sp_id=None):
         if label is not None:
             label = dict(label, text=diagram.nodes[eid]['name'])
         arts = artifacts.get(eid, [])
-        ring = ARTIFACT_RING
-        if arts:                    # кольцо под артефакты + зазор G с двух сторон
-            ring = max(ring, max(a['thickness'] for a in arts)
-                       + 2 * ARTIFACT_GAP)
+        grps = groups.get(eid, [])
+        ring = Ring.thickness(arts, [GROUP_PAD] * len(grps))
         items.append({
             'id': eid,
             'tag': diagram.nodes[eid]['tag'],
@@ -848,8 +1096,9 @@ def build_network(diagram, sp_id=None):
             'w': size['w'], 'h': size['h'],     # габарит = форма (шаг 3)
             'shape': size['shape'],
             'label': label,
-            'ring': ring,                       # толщина кольца артефактов
+            'ring': ring,                       # толщина кольца резерва
             'artifacts': arts,
+            'groups': grps,                     # группы элемента (рамка)
             'xml_idx': xml_idx,
             'layout': size.get('layout'),       # раскладка структуры подпроцесса
         })
@@ -857,9 +1106,9 @@ def build_network(diagram, sp_id=None):
     # сетка без столбцов и строк, шаги 3–8 над пустым набором ничего не делают
     n_branches = max((it['branch'] for it in items), default=0)
     n_steps = max((it['step'] for it in items), default=0)
-    if sp_id is None:
-        n_roles = len(diagram.lanes) or max((it['role'] for it in items),
-                                            default=0)
+    if is_process:
+        n_roles = len(diagram.lanes_by_process.get(sp_id, [])) \
+            or max((it['role'] for it in items), default=0)
     else:                       # структура подпроцесса — одна роль
         n_roles = 1
     return Grid(n_steps, n_branches, n_roles), items
@@ -906,36 +1155,16 @@ def element_center(widths, heights, col_idx, row_idx):
 def artifact_rects(item, x0, y0, cell_w, cell_h):
     """Где лежат артефакты элемента в кольце его ячейки (координаты сетки).
 
-    Конфликтные зоны (продолжение полос резерва линий в кольцо) — отрезки
-    от углов, артефакты их не занимают. Свободные отрезки кольца: по
-    горизонтали [R+gap, W−R−gap], по вертикали [R+gap, H−R−gap],
-    gap = max(L, G); артефакт в полосе кольца центрирован. Горизонтальные
-    артефакты — в нижнюю полосу кольца, вертикальные — в правую (несколько —
-    рядком). Возвращает [{'art', 'x', 'y'}] — левый верхний угол габарита
-    артефакта в координатах сетки.
+    Кольцо ячейки (шаг 2–3, Ring): горизонтальные артефакты — рядком в
+    нижней полосе кольца ('b'), вертикальные — в правой ('r'); полоса
+    центрируется по свободному отрезку (вне конфликтных зон: отступ
+    gap = max(L, G) от углов ячейки) — Ring.row. Возвращает [{'art', 'x',
+    'y'}] — левый верхний угол габарита артефакта в координатах сетки.
     """
-    ring = item.get('ring', ARTIFACT_RING)
-    gap = max(LINE_BAND, ARTIFACT_GAP)          # отступ от углов/зон + зазор
-    out = []
+    ring = Ring(x0, y0, cell_w, cell_h, item.get('ring', ARTIFACT_RING))
     horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
-    if horiz:
-        span0, span1 = x0 + ring + gap, x0 + cell_w - ring - gap
-        total = sum(a['w'] for a in horiz) + gap * (len(horiz) - 1)
-        cx = span0 + max(0.0, (span1 - span0 - total) / 2.0)
-        for art in horiz:
-            fy = y0 + cell_h - ring + (ring - art['h']) / 2.0
-            out.append({'art': art, 'x': cx, 'y': fy})
-            cx += art['w'] + gap
     vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    if vert:
-        span0, span1 = y0 + ring + gap, y0 + cell_h - ring - gap
-        total = sum(a['h'] for a in vert) + gap * (len(vert) - 1)
-        cy = span0 + max(0.0, (span1 - span0 - total) / 2.0)
-        for art in vert:
-            fx = x0 + cell_w - ring + (ring - art['w']) / 2.0
-            out.append({'art': art, 'x': fx, 'y': cy})
-            cy += art['h'] + gap
-    return out
+    return ring.row('b', horiz) + ring.row('r', vert)
 
 
 # ============================================================================
@@ -1082,7 +1311,6 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
     for fl in flows.values():
         wps = fl['waypoints']
         segs.extend(zip(wps, wps[1:]))
-    gap = max(LINE_BAND, ARTIFACT_GAP)
     out = {}
     for it in items:
         if slots is not None:
@@ -1094,7 +1322,7 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
         places = artifact_rects(it, x0, y0, W, H)
         if not places:
             continue
-        ring = it.get('ring', ARTIFACT_RING)
+        ring = Ring(x0, y0, W, H, it.get('ring', ARTIFACT_RING))
         for pl in places:
             art = pl['art']
             w, h = art['w'], art['h']
@@ -1102,15 +1330,9 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
             if not _art_hits((x, y, w, h), segs):
                 continue
             horiz = art['horizontal']
-            # 1) сдвиг вдоль своей полосы
-            if horiz:
-                lo = x0 + ring + gap
-                hi = x0 + W - ring - gap - w
-                cur = x
-            else:
-                lo = y0 + ring + gap
-                hi = y0 + H - ring - gap - h
-                cur = y
+            # 1) сдвиг вдоль своей полосы кольца
+            lo, hi = ring.span('b' if horiz else 'r', w, h)
+            cur = x if horiz else y
             best = None
             if hi >= lo - 1e-9:
                 cands = {lo, hi}
@@ -1139,16 +1361,7 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
             order = ['r', 'b', 'l', 't']
             k = order.index(band)
             for nb in order[k + 1:] + order[:k]:
-                if nb == 'b':
-                    cand = (x0 + (W - w) / 2.0,
-                            y0 + H - ring + (ring - h) / 2.0)
-                elif nb == 't':
-                    cand = (x0 + (W - w) / 2.0, y0 + (ring - h) / 2.0)
-                elif nb == 'r':
-                    cand = (x0 + W - ring + (ring - w) / 2.0,
-                            y0 + (H - h) / 2.0)
-                else:                       # 'l'
-                    cand = (x0 + (ring - w) / 2.0, y0 + (H - h) / 2.0)
+                cand = ring.center(nb, w, h)
                 if not _art_hits((cand[0], cand[1], w, h), segs):
                     pl['x'], pl['y'] = cand
                     break
@@ -2922,11 +3135,13 @@ def _rect_dict(rect, ox=0.0, oy=0.0):
     return {'x': rect[0] + ox, 'y': rect[1] + oy, 'w': rect[2], 'h': rect[3]}
 
 
-def pool_shapes(diagram, items, geom):
-    """Пул (Participant) и дорожки — рамка вокруг финальной раскладки.
+def pool_shapes(diagram, items, geom, process_id=None):
+    """Пул (Participant) и дорожки процесса — рамка вокруг его раскладки.
 
     Пул и дорожки — отдельная тема (в шаги 1–8 не входит; TODO —
-    полноценный шаг «пул и дорожки»). Рамка по финальной раскладке:
+    полноценный шаг «пул и дорожки»). Рамка по финальной раскладке процесса
+    (`process_id`; по умолчанию — первый процесс; у каждого процесса свои
+    дорожки и свой участник):
       * дорожка роли — вертикальный диапазон её содержимого (боксы,
         артефакты, подписи элементов); граница соседних дорожек — середина
         зазора между диапазонами (зазор ≥ LANE_GAP обеспечен шагом 8:
@@ -2934,13 +3149,15 @@ def pool_shapes(diagram, items, geom):
       * содержимое отстоит от линий пула и дорожек на POOL_PAD: рамка
         дорожек — габарит содержимого плюс POOL_PAD со всех сторон;
       * пул — рамка дорожек плюс шапка POOL_HEADER слева (полоса имени
-        участника, как в исходных схемах); рамку пула получает только
-        участник раскладываемого процесса (pool_participant) — пулы других
-        процессов и «чёрные ящики» не трогаем.
+        участника, как в исходных схемах); рамку пула получает участник
+        этого процесса (pool_participant) — пулы других процессов и
+        «чёрные ящики» — свои блоки схемы (scheme_blocks).
     Возвращает {id участника: {...}, lane_id: {...}} — ключи совпадают с
     bpmnElement фигур DI-слоя (generate_di_layer_xml).
     """
-    if not diagram.lanes:
+    pid = diagram.process_id if process_id is None else process_id
+    lanes = diagram.lanes_by_process.get(pid, [])
+    if not lanes:
         return {}
     roles = {}
     for it in items:
@@ -2960,7 +3177,7 @@ def pool_shapes(diagram, items, geom):
             band[0] = min(band[0], r[1])
             band[1] = max(band[1], r[1] + r[3])
     xs0, ys0, xs1, ys1 = content_bbox(geom)
-    n = len(diagram.lanes)
+    n = len(lanes)
     bands = []
     for k in range(1, n + 1):
         if k in roles:
@@ -2974,14 +3191,221 @@ def pool_shapes(diagram, items, geom):
     lane_x = xs0 - POOL_PAD
     lane_w = (xs1 - xs0) + 2 * POOL_PAD
     out = {}
-    pool = diagram.pool_participant()
+    pool = diagram.pool_participant(pid)
     if pool is not None:
         out[pool] = {'x': lane_x - POOL_HEADER, 'y': bounds[0],
                      'w': lane_w + POOL_HEADER,
                      'h': bounds[-1] - bounds[0]}
-    for k, lane in enumerate(diagram.lanes):
+    for k, lane in enumerate(lanes):
         out[lane['id']] = {'x': lane_x, 'y': bounds[k],
                            'w': lane_w, 'h': bounds[k + 1] - bounds[k]}
+    return out
+
+
+def scheme_blocks(diagram):
+    """Блоки схемы сверху вниз: процессы и чёрные ящики.
+
+    Процессов на схеме может быть сколько угодно; каждый раскладывается
+    своим независимым прогоном (layout_structure), в порядке XML. Пулы
+    встают друг под другом в порядке появления в разметке — участники
+    collaboration по порядку XML; процессы без участника — следом, в
+    порядке XML. Зазор между блоками — константа POOL_GAP.
+
+    «Чёрный ящик» — участник без processRef: пустая рамка размером с самый
+    большой пул схемы (по площади), выровненная по нему (та же левая
+    граница и та же ширина).
+
+    Возвращает блоки:
+      {'kind': 'process', 'process': pid, 'pool': participant_id | None,
+       'layout': раскладка процесса, 'shapes': рамки пула и дорожек (в
+       координатах схемы), 'ox', 'oy' — смещение раскладки процесса,
+       'frame_local'/'frame' — рамка блока (пул или габарит содержимого)};
+      {'kind': 'box', 'participant': participant_id, 'rect': {...}}.
+    """
+    layouts = {pid: layout_structure(diagram, pid)
+               for pid in diagram.processes}
+    order = []
+    used = set()
+    for part_id, part in diagram.participants.items():
+        pref = part.get('processRef')
+        if pref in layouts and pref not in used:
+            used.add(pref)
+            order.append({'kind': 'process', 'process': pref, 'pool': part_id})
+        elif pref not in layouts:          # чёрный ящик (или чужой процесс)
+            order.append({'kind': 'box', 'participant': part_id})
+    for pid in diagram.processes:
+        if pid not in used:
+            order.append({'kind': 'process', 'process': pid, 'pool': None})
+    single = len(order) == 1 and order[0]['kind'] == 'process'
+    for b in order:
+        if b['kind'] != 'process':
+            continue
+        lay = layouts[b['process']]
+        b['layout'] = lay
+        shapes = pool_shapes(diagram, lay['items'], lay['geom'], b['process'])
+        b['shapes_local'] = shapes
+        pool = shapes.get(b['pool']) if b['pool'] else None
+        if pool is not None:
+            frame = pool
+        elif shapes:                       # дорожки без пула
+            xs0 = min(r['x'] for r in shapes.values())
+            ys0 = min(r['y'] for r in shapes.values())
+            xs1 = max(r['x'] + r['w'] for r in shapes.values())
+            ys1 = max(r['y'] + r['h'] for r in shapes.values())
+            frame = {'x': xs0, 'y': ys0, 'w': xs1 - xs0, 'h': ys1 - ys0}
+        else:                              # без пула и дорожек — контент
+            x0, y0, x1, y1 = content_bbox(lay['geom'])
+            frame = {'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0}
+        b['frame_local'] = frame
+    pools = [b['frame_local'] for b in order
+             if b['kind'] == 'process' and b['pool']
+             and b['pool'] in b['shapes_local']]
+    if not pools:                          # пулов нет — по габариту блока
+        pools = [b['frame_local'] for b in order if b['kind'] == 'process']
+    big = max(pools, key=lambda r: r['w'] * r['h']) if pools else None
+    box_w = big['w'] if big else 0.0
+    box_h = big['h'] if big else 0.0
+    cursor = 0.0
+    for b in order:
+        if b['kind'] == 'process':
+            fr = b['frame_local']
+            if single:                     # одна структура — как есть
+                b['ox'], b['oy'] = 0.0, 0.0
+            else:                          # пулы — по левому краю схемы
+                b['ox'] = -fr['x']
+                b['oy'] = cursor - fr['y']
+            b['frame'] = {'x': fr['x'] + b['ox'], 'y': fr['y'] + b['oy'],
+                          'w': fr['w'], 'h': fr['h']}
+            b['shapes'] = {sid: {'x': r['x'] + b['ox'],
+                                 'y': r['y'] + b['oy'],
+                                 'w': r['w'], 'h': r['h']}
+                           for sid, r in b['shapes_local'].items()}
+            cursor = b['frame']['y'] + fr['h'] + POOL_GAP
+        else:                              # чёрный ящик — по левому краю
+            b['rect'] = {'x': 0.0, 'y': cursor, 'w': box_w, 'h': box_h}
+            cursor += box_h + POOL_GAP
+    return order
+
+
+def route_cross_message_flows(diagram, blocks):
+    """Потоки сообщений между процессами и на пулы — шаг 6 в общей схеме.
+
+    В раскладке одного процесса прокладываются только потоки, у которых оба
+    конца — элементы этого процесса (`route_message_flows`). Потоки между
+    элементами разных процессов и потоки на участника (пул) прокладываются
+    здесь — по тем же правилам шага 6, в общей системе координат: боксы —
+    элементы всех процессов, участник — его рамка (пул — конец линии, не
+    препятствие). Порядок — XML; уже проложенные линии (в том числе внутри
+    процессов) разводятся теми же правилами (avoid).
+
+    Возвращает [{'id', 'waypoints', 'name', 'source', 'target'}] в порядке
+    XML — только новые (не проложенные внутри процессов) потоки.
+    """
+    boxes = {}
+    routed = []
+    done = set()
+    for b in blocks:
+        if b['kind'] != 'process':
+            continue
+        ox, oy = b['ox'], b['oy']
+        for eid, box in b['layout']['geom']['boxes'].items():
+            boxes[eid] = (box[0] + ox, box[1] + oy, box[2], box[3])
+        for f in b['layout']['geom']['msg_flows']:
+            done.add(f['id'])
+            routed.append([(p[0] + ox, p[1] + oy) for p in f['waypoints']])
+    pools = {}
+    for b in blocks:
+        if b['kind'] == 'process':
+            if b.get('pool') and b['pool'] in b.get('shapes', {}):
+                r = b['shapes'][b['pool']]
+                pools[b['pool']] = (r['x'], r['y'], r['w'], r['h'])
+        else:
+            r = b['rect']
+            pools[b['participant']] = (r['x'], r['y'], r['w'], r['h'])
+    out = []
+    for fid, mf in diagram.message_flows.items():
+        if fid in done:
+            continue
+        src, tgt = mf['source'], mf['target']
+        view = dict(boxes)
+        if src in pools:
+            view[src] = pools[src]
+        if tgt in pools:
+            view[tgt] = pools[tgt]
+        if src not in view or tgt not in view:
+            continue
+        wps = message_route(src, tgt, view, avoid=routed)
+        routed.append(wps)
+        out.append({'id': fid, 'waypoints': wps,
+                    'name': mf.get('name', ''),
+                    'source': src, 'target': tgt})
+    return out
+
+
+def place_cross_message_labels(diagram, blocks, cross):
+    """Подписи потоков сообщений, проложенных вне процессов (шаг 7).
+
+    Кандидаты — по правилам шага 7 (`msg_candidates`: у маркера, середина
+    последнего отрезка, середина коридоров); проверка — `_valid` на общей
+    геометрии схемы: боксы всех процессов, все отрезки линий (включая
+    межпроцессные потоки), артефакты, уже размещённые подписи (всех
+    процессов и этих потоков). Сетки вне процесса нет — «в пределах сетки»
+    не проверяется (как шаг 8). Возвращает [{'kind': 'message', 'id',
+    'rect', 'place', ...}].
+    """
+    geo = {'boxes': {}, 'segs': [], 'arts': [], 'W': 0.0, 'H': 0.0}
+    placed = {}
+    for b in blocks:
+        if b['kind'] != 'process':
+            continue
+        ox, oy = b['ox'], b['oy']
+        geom = b['layout']['geom']
+        for eid, box in geom['boxes'].items():
+            geo['boxes'][eid] = (box[0] + ox, box[1] + oy, box[2], box[3])
+        for f in geom['flows']:
+            wps = [(p[0] + ox, p[1] + oy) for p in f['waypoints']]
+            for p, q in zip(wps, wps[1:]):
+                geo['segs'].append(('seq:' + f['id'], p, q))
+        for f in geom['msg_flows']:
+            wps = [(p[0] + ox, p[1] + oy) for p in f['waypoints']]
+            for p, q in zip(wps, wps[1:]):
+                geo['segs'].append(('msg:' + f['id'], p, q))
+        for a in geom['assoc']:
+            geo['segs'].append(('assoc:' + a['id'],
+                                (a['p0'][0] + ox, a['p0'][1] + oy),
+                                (a['p1'][0] + ox, a['p1'][1] + oy)))
+        for pls in geom['places'].values():
+            for pl in pls:
+                art = pl['art']
+                geo['arts'].append((pl['x'] + ox, pl['y'] + oy,
+                                    art['w'], art['h']))
+        for lab in geom['labels']:
+            r = lab['rect']
+            placed[lab['id']] = (r[0] + ox, r[1] + oy, r[2], r[3])
+    for f in cross:
+        wps = f['waypoints']
+        for p, q in zip(wps, wps[1:]):
+            geo['segs'].append(('msg:' + f['id'], p, q))
+    out = []
+    for f in cross:
+        name = (f.get('name') or '').strip()
+        if not name:
+            continue
+        w, h, lines = plate_size(name)
+        lab = {'kind': 'message', 'id': f['id'], 'text': name, 'w': w,
+               'h': h, 'lines': lines, 'waypoints': f['waypoints']}
+        chosen = None
+        for cname, rect in candidates(lab, geo):
+            ok, _why = _valid(rect, geo, placed, bounded=False)
+            if ok:
+                chosen = (cname, rect)
+                break
+        if chosen is None:
+            raise ValueError('labels: no place for %s %r' % (f['id'], name))
+        placed[f['id']] = chosen[1]
+        out.append({'kind': 'message', 'id': f['id'], 'text': name,
+                    'w': w, 'h': h, 'lines': lines,
+                    'rect': chosen[1], 'place': chosen[0]})
     return out
 
 
@@ -2989,15 +3413,24 @@ def _add_structure_di(layout, ox, oy, shapes, edges):
     """DI-записи одной структуры (со смещением ox, oy) и её подпроцессов.
 
     ox, oy — куда в координатах схемы встаёт левый верхний угол содержимого
-    структуры. Фигуры — боксы элементов, подписи событий и шлюзов,
-    артефакты (форма и подпись); рёбра — линии тока, потоки сообщений,
-    ассоциации и их подписи. Вложенные подпроцессы — рекурсивно:
-    содержимое их структуры ставится в бокс подпроцесса с отступом рамки
-    (SUBPROCESS_PAD слева, SUBPROCESS_HEADER сверху).
+    структуры. Фигуры — боксы элементов, подписи событий и шлюзов, рамки
+    групп (до артефактов и подписей), артефакты (форма и подпись); рёбра —
+    линии тока, потоки сообщений, ассоциации и их подписи. Вложенные
+    подпроцессы — рекурсивно: содержимое их структуры ставится в бокс
+    подпроцесса с отступом рамки (SUBPROCESS_PAD слева, SUBPROCESS_HEADER
+    сверху).
     """
     geom = layout['geom']
     for eid, b in geom['boxes'].items():
         shapes[eid] = {'x': b[0] + ox, 'y': b[1] + oy, 'w': b[2], 'h': b[3]}
+    for g in group_frames(layout['items'], geom['boxes']):
+        shapes[g['id']] = {'x': g['x'] + ox, 'y': g['y'] + oy,
+                           'w': g['w'], 'h': g['h']}
+        if g.get('label'):
+            lb = g['label']
+            shapes[g['id']]['label'] = {'x': lb['x'] + ox,
+                                        'y': lb['y'] + oy,
+                                        'w': lb['w'], 'h': lb['h']}
     for lab in geom['labels']:
         if lab['kind'] == 'element':
             shapes[lab['id']]['label'] = _rect_dict(lab['rect'], ox, oy)
@@ -3035,18 +3468,33 @@ def _add_structure_di(layout, ox, oy, shapes, edges):
                           shapes, edges)
 
 
-def build_di_layer(diagram, layout):
-    """DI-словарь по раскладке процесса: {'shapes': {...}, 'edges': {...}}.
+def build_di_layer(diagram, blocks):
+    """DI-словарь по блокам схемы: {'shapes': {...}, 'edges': {...}}.
 
-    shapes — фигуры: элементы (боксы), подписи событий и шлюзов, артефакты
-    (форма и подпись), пул и дорожки; edges — рёбра: линии тока, потоки
-    сообщений, ассоциации и их подписи. Подпроцессы — рекурсивно: их
-    содержимое встаёт в бокс подпроцесса (см. _add_structure_di).
+    blocks — блоки схемы (`scheme_blocks`): процессы своими раскладками со
+    смещениями (ox, oy), их пулы и дорожки — рамками, чёрные ящики —
+    пустыми рамками. shapes — фигуры: элементы (боксы), подписи событий и
+    шлюзов, рамки групп, артефакты (форма и подпись), пул и дорожки; edges —
+    рёбра: линии тока, потоки сообщений (внутри процессов и межпроцессные —
+    `route_cross_message_flows`), ассоциации и их подписи. Подпроцессы —
+    рекурсивно: их содержимое встаёт в бокс подпроцесса (см.
+    _add_structure_di).
     """
     shapes = {}
     edges = {}
-    _add_structure_di(layout, 0.0, 0.0, shapes, edges)
-    shapes.update(pool_shapes(diagram, layout['items'], layout['geom']))
+    for b in blocks:
+        if b['kind'] == 'process':
+            _add_structure_di(b['layout'], b['ox'], b['oy'], shapes, edges)
+            for sid, r in b['shapes'].items():
+                shapes[sid] = {'x': r['x'], 'y': r['y'],
+                               'w': r['w'], 'h': r['h']}
+        else:                           # чёрный ящик — пустая рамка
+            shapes[b['participant']] = dict(b['rect'])
+    cross = route_cross_message_flows(diagram, blocks)
+    for f in cross:
+        edges[f['id']] = {'waypoints': list(f['waypoints'])}
+    for lab in place_cross_message_labels(diagram, blocks, cross):
+        edges[lab['id']]['label'] = _rect_dict(lab['rect'])
     return {'shapes': shapes, 'edges': edges}
 
 
@@ -3063,8 +3511,8 @@ class BpmnLayoutGenerator:
 
     def generate_di_layer(self, xml_text):
         diagram = Diagram(xml_text=xml_text)
-        layout = layout_structure(diagram)
-        return build_di_layer(diagram, layout)
+        blocks = scheme_blocks(diagram)
+        return build_di_layer(diagram, blocks)
 
 
 # ============================================================================

@@ -109,17 +109,31 @@ build_network(structure):
 Столбец `(s, b)` один на все роли, строка `(r, b)` одна на все шаги —
 поэтому коридоры стыкуются между тайлами и идут сквозь всю сеть.
 
-## 3c. Слот элемента, резервы ячейки и кольцо артефактов
+## 3c. Слот элемента, резервы ячейки и кольцо резерва
+
+Кольцо резерва ячейки — универсальная полоса по периметру ячейки (класс
+`Ring`). В кольце живут «объекты кольца»: артефакты (сноска, объект данных,
+хранилище данных) и рамки групп. Кольцо у всех объектов элемента одно, его
+толщина — максимум требований объектов; метрика полос кольца (свободный
+отрезок полосы, центр полосы, ряд объектов в полосе) — методы `Ring`
+(`span`, `center`, `row`, `span_need`): ими пользуются и постановка
+(`artifact_rects`), и развод A14 (`resolve_artifacts`). Кольца соседних
+ячеек стыкуются по границам ячеек — кольца ячеек образуют сеть.
 
 ```text
 slot(e) := ( col(step[e], branch[e]), row(role[e], branch[e]) )
            # диагональная ячейка (b, b) тайла (s, r)
 
-ring(e) := max( R_min, max { thickness(a) + 2·G : a ∈ artifacts(e) } )
+ring(e) := max( R_min,
+                max { thickness(a) + 2·G : a ∈ artifacts(e) },
+                max { GROUP_PAD + G : g ∈ groups(e) } )
     thickness(a) := h_a, если артефакт горизонтальный (w_a ≥ h_a),
                     иначе w_a
     G — минимальный зазор артефакт–объект (ARTIFACT_GAP): артефакт
         центрируется в полосе кольца, с каждой стороны остаётся по G
+    GROUP_PAD — отступ рамки группы от её элементов: рамка группы —
+        такой же объект кольца, как артефакт (Ring.need_frame), кольцо
+        растёт под неё
 
 required_cell(e):
     gap := max(L_band, G)
@@ -167,7 +181,14 @@ required_cell(e):
   `[ring+max(L,G), H−ring−max(L,G)]`;
 * поэтому ячейка растёт и под длину артефактов полосы (см. `required_cell`):
   для одного артефакта — `длина + 2·ring + 2·gap`, для рядка — сумма длин
-  плюс зазоры между ними и по краям.
+  плюс зазоры между ними и по краям;
+* **группы** (`<bpmn:group categoryValueRef>`): группа захватывает все свои
+  элементы — узлы с тем же `<bpmn:categoryValueRef>` (`node['categories']`,
+  `element_groups`); рамка группы (`group_frames`) — общий габарит боксов
+  её элементов плюс `GROUP_PAD` по сторонам; подпись группы — значение
+  категории (`categoryValue`) — плашкой `plate_size` сверху по центру
+  рамки. Рамка рисуется поверх схемы (DI-фигура группы), кольцо её
+  элементов выросло под неё (`Ring.need_frame`).
 
 ## 3d. Постановка элемента — расширение коридоров
 
@@ -287,6 +308,16 @@ Task_4, Task_5, Task_10 → ?5, ?8 → Task_3, Task_6, Task_8 → Task_8.1 → ?
   — та же привязка «элемент ↔ артефакт», что `association`; в прототипе —
   `Diagram`, там же: `_parse_artifact`, `_parse_collaboration`,
   `required_cell` — рост ячейки под рядок артефактов);
+* прототип (`bpmn-di-generator.py`): кольцо — класс `Ring` (требования
+  объектов: `need_artifact`, `need_frame`; толщина — `thickness`;
+  геометрия полос — `span`, `center`, `row`, `span_need`; на него
+  переведены `build_network`, `required_cell`, `artifact_rects`,
+  `resolve_artifacts`); группы — `element_groups` (членство по
+  `categoryValueRef`), `group_frames` (рамка + подпись), `GROUP_PAD`;
+  несколько процессов — `Diagram` разбирает все `<bpmn:process>` (в
+  порядке XML, у узлов поле `process`), `structure_elements` — по id
+  процесса, `scheme_blocks` — блоки схемы (процессы и чёрные ящики),
+  `pool_shapes(..., process_id)` — пул и дорожки своего процесса;
 * иллюстрация: `visualizer/step3_gif.py` (SVG → headless Chrome → GIF;
   запуск `python visualizer/step3_gif.py`, режим сверки
   `python visualizer/step3_gif.py --probe`); сетка двух тонов — основная
