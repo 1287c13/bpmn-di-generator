@@ -312,15 +312,20 @@ def _cell_of(state, x, y):
     return ci, ri
 
 
+def _in_grid(geo, rect):
+    """Прямоугольник внутри габарита сетки (0…W, 0…H)."""
+    return (rect[0] >= -EPS and rect[1] >= -EPS
+            and rect[0] + rect[2] <= geo['W'] + EPS
+            and rect[1] + rect[3] <= geo['H'] + EPS)
+
+
 def _valid(rect, geo, placed, bounded=True):
     """Кандидат валиден: не пересекает линии, боксы, артефакты, подписи.
 
     bounded — проверять «в пределах сетки» (шаг 7: сетка есть); на шаге 8
     сетки уже нет — плашка может выходить за габарит содержимого (W/H geo).
     """
-    x, y, w, h = rect
-    if bounded and (x < -EPS or y < -EPS or x + w > geo['W'] + EPS
-                    or y + h > geo['H'] + EPS):
+    if bounded and not _in_grid(geo, rect):
         return False, 'outside'
     for name, p, q in geo['segs']:
         if _seg_hits_rect(p, q, rect):
@@ -337,12 +342,52 @@ def _valid(rect, geo, placed, bounded=True):
     return True, 'ok'
 
 
+def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
+    """Кандидат невалиден — вылечит ли его рост ячейки?
+
+    То же правило, что в прототипе (`_grow_to_fit` в bpmn-di-generator.py):
+    плашка шире своей ячейки (столбец/строка по центру кандидата) — ячейка
+    растёт до размера плашки, сетка пересчитывается заново, кандидат берётся
+    тем же именем в новой геометрии и проверяется заново. Валиден — рост
+    принимается (проход начинается сначала); иначе — None.
+    """
+    cx = rect[0] + rect[2] / 2.0
+    cy = rect[1] + rect[3] / 2.0
+    if not _in_grid(geo, (cx, cy, 0.0, 0.0)):
+        return None                     # центра нет в сетке — ячейки нет
+    ci, ri = _cell_of(state, cx, cy)
+    cw = state['widths'][ci]
+    ch = state['heights'][ri]
+    if lab['w'] <= cw + EPS and lab['h'] <= ch + EPS:
+        return None                     # ячейка уже не меньше плашки
+    grown = dict(state)
+    wl = list(state['widths'])
+    hl = list(state['heights'])
+    wl[ci] = max(cw, lab['w'])
+    hl[ri] = max(ch, lab['h'])
+    grown['widths'] = wl
+    grown['heights'] = hl
+    geo2 = geometry(grown, diagram, grid, items)
+    for name2, rect2 in candidates(lab, geo2):
+        if name2 != name:
+            continue
+        if _valid(rect2, geo2, {})[0]:
+            return {'id': lab['id'], 'kind': lab['kind'],
+                    'text': lab['text'], 'place': name,
+                    'cell': (ci, ri), 'from': (cw, ch),
+                    'to': (wl[ci], hl[ri])}
+        return None
+    return None
+
+
 def place_labels(state, diagram, grid, items):
     """Подписи шага 7: цикл до стабилизации (пересчёт сетки при росте ячеек).
 
     Проход: геометрия заново → подписи по порядку → для каждой перебор
     кандидатов: невалидный (пересекает линии/боксы/артефакты/подписи или
-    вне сетки) пропускается; у первого валидного проверяется ячейка —
+    вне сетки) пропускается, если только его не вылечит рост ячейки
+    (`_grow_to_fit`: плашка шире своей ячейки — ячейка растёт до плашки,
+    проход заново); у первого валидного проверяется ячейка —
     если она меньше подписи (столбец уже ширины или строка ниже высоты),
     в столбец и строку добавляется недостающее (ширина столбца := ширина
     подписи, высота строки := высота подписи), проход начинается заново с
@@ -368,21 +413,24 @@ def place_labels(state, diagram, grid, items):
             chosen = None
             for name, rect in candidates(lab, geo):
                 ok, _why = _valid(rect, geo, placed)
-                if not ok:
-                    continue               # занято — пробуем следующий
-                cx = rect[0] + rect[2] / 2.0
-                cy = rect[1] + rect[3] / 2.0
-                ci, ri = _cell_of(state, cx, cy)
-                cw = state['widths'][ci]
-                ch = state['heights'][ri]
-                if lab['w'] > cw + EPS or lab['h'] > ch + EPS:
-                    grow = {'id': lab['id'], 'kind': lab['kind'],
-                            'text': lab['text'], 'place': name,
-                            'cell': (ci, ri), 'from': (cw, ch),
-                            'to': (max(cw, lab['w']), max(ch, lab['h']))}
+                if ok:
+                    cx = rect[0] + rect[2] / 2.0
+                    cy = rect[1] + rect[3] / 2.0
+                    ci, ri = _cell_of(state, cx, cy)
+                    cw = state['widths'][ci]
+                    ch = state['heights'][ri]
+                    if lab['w'] > cw + EPS or lab['h'] > ch + EPS:
+                        grow = {'id': lab['id'], 'kind': lab['kind'],
+                                'text': lab['text'], 'place': name,
+                                'cell': (ci, ri), 'from': (cw, ch),
+                                'to': (max(cw, lab['w']), max(ch, lab['h']))}
+                        break
+                    chosen = (name, rect, (ci, ri))
                     break
-                chosen = (name, rect, (ci, ri))
-                break
+                grow = _grow_to_fit(lab, name, rect, state, diagram, grid,
+                                    items, geo)
+                if grow is not None:
+                    break
             if grow is not None:
                 break
             if chosen is None:

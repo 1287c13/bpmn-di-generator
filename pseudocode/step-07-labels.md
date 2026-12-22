@@ -121,6 +121,17 @@ cell_of(state, x, y):
     c := столбец, в чей интервал xs попадает x
     r := строка,  в чей интервал ys попадает y
     вернуть (c, r)
+
+grow_to_fit(label, имя, rect, state):          # лечит ли кандидата рост ячейки
+    если центр rect вне сетки (0…W, 0…H): вернуть нет   # ячейки нет
+    (c, r) := cell_of(центр rect)
+    если label.w <= widths[c] и label.h <= heights[r]: вернуть нет
+    state' := state с  widths[c] := max(widths[c], label.w),
+                       heights[r] := max(heights[r], label.h)
+    geo'   := geometry(state')                 # геометрия выросшей сетки заново
+    (имя, rect') := тот же кандидат в geo'
+    если valid(rect', geo', { }): вернуть (label, c, r, widths[c], heights[r])
+    иначе: вернуть нет
 ```
 
 ## 7d. Цикл размещения и рост ячеек
@@ -136,15 +147,16 @@ place_labels(state):
         для label из labels:
             chosen := нет
             для (имя, rect) из candidates(label, geo):
-                если не valid(rect, geo, placed):
-                    продолжаем                     # занято — следующий
-                (c, r) := cell_of(центр rect)
-                если label.w > widths[c] или label.h > heights[r]:
-                    grow := (label, c, r,
-                             widths[c] := max(widths[c], label.w),
-                             heights[r] := max(heights[r], label.h))
-                    прервать перебор                   # освободить место
-                chosen := (имя, rect) ; прервать перебор
+                если valid(rect, geo, placed):
+                    (c, r) := cell_of(центр rect)
+                    если label.w > widths[c] или label.h > heights[r]:
+                        grow := (label, c, r,
+                                 widths[c] := max(widths[c], label.w),
+                                 heights[r] := max(heights[r], label.h))
+                        прервать перебор               # освободить место
+                    chosen := (имя, rect) ; прервать перебор
+                grow := grow_to_fit(label, имя, rect, state)
+                если grow: прервать перебор        # невалиден, но рост лечит
             если grow: прервать проход
             если chosen нет: ошибка (место не найдено)
             placed[label] := chosen.rect
@@ -160,6 +172,14 @@ place_labels(state):
 недостающее и проход начинается заново; иначе кандидат принят. Столбцы и
 строки общие для всех тайлов, поэтому рост сдвигает всё правее/ниже —
 вместе с линиями и уже поставленными подписями.
+
+**Подпись у края сетки** (22.12.2026): кандидат невалиден, но плашка шире
+своей ячейки — рост ячейки до размера плашки (`grow_to_fit`) и проверка
+кандидата заново на выросшей сетке. Валиден там — рост принят, проход
+начинается сначала; не стал — кандидат пропускается, как раньше (пересечение
+линии или чужого бокса ростом не лечится). Так подпись элемента в крайней
+колонке растит колонку до плашки (элемент перецентровывается, плашка встаёт
+ровно в неё) вместо «нет места».
 
 ## Инварианты
 
@@ -221,7 +241,9 @@ place_labels(state):
 
 * `visualizer/bmlab/labels7.py` — `plate_size`, `wrap_words`, `geometry`,
   `collect_labels`, `exit_candidates`, `bend_candidates`, `msg_candidates`,
-  `assoc_candidates`, `candidates`, `_valid`, `_cell_of`, `place_labels`;
+  `assoc_candidates`, `candidates`, `_valid`, `_in_grid`, `_cell_of`,
+  `_grow_to_fit`, `place_labels` (то же в прототипе — `bpmn-di-generator.py`,
+  раздел «Шаг 7»);
 * `visualizer/bmlab/msg6.py` — `route_message_flows`, `association_lines`;
 * `visualizer/step7_gif.py` — иллюстрация (GIF + PNG 2×), `--probe`;
 * `docs/step-07-labels.md` — полное описание; `readme.md` — раздел шага;
