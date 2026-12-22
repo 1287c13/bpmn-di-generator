@@ -342,14 +342,41 @@ def _valid(rect, geo, placed, bounded=True):
     return True, 'ok'
 
 
+def _conflict_growth(rect, geo):
+    """На сколько вырастить столбец/строку ячейки, чтобы ушёл наезд плашки.
+
+    То же правило, что в прототипе (`_conflict_growth` в bpmn-di-generator.py):
+    элемент ячейки центрирован в ней, поэтому столбец, выросший на Δ, двигает
+    его вправо на Δ/2 (строка — вниз на Δ/2) — нужный рост равен удвоенному
+    наезду плашки на блокирующий прямоугольник (бокс, артефакт), если плашка
+    левее/выше него.
+    """
+    rx1 = rect[0] + rect[2]
+    ry1 = rect[1] + rect[3]
+    rcx = rect[0] + rect[2] / 2.0
+    rcy = rect[1] + rect[3] / 2.0
+    dw = 0.0
+    dh = 0.0
+    for b in list(geo['boxes'].values()) + list(geo['arts']):
+        if not _rects_overlap(rect, b):
+            continue
+        if rcx < b[0] + b[2] / 2.0:
+            dw = max(dw, 2.0 * (rx1 - b[0]))
+        if rcy < b[1] + b[3] / 2.0:
+            dh = max(dh, 2.0 * (ry1 - b[1]))
+    return dw, dh
+
+
 def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
     """Кандидат невалиден — вылечит ли его рост ячейки?
 
     То же правило, что в прототипе (`_grow_to_fit` в bpmn-di-generator.py):
     плашка шире своей ячейки (столбец/строка по центру кандидата) — ячейка
-    растёт до размера плашки, сетка пересчитывается заново, кандидат берётся
-    тем же именем в новой геометрии и проверяется заново. Валиден — рост
-    принимается (проход начинается сначала); иначе — None.
+    растёт до размера плашки; ячейка уже не меньше плашки, но плашка наезжает
+    на содержимое своей ячейки — ячейка растёт под конфликт (`_conflict_growth`).
+    Сетка пересчитывается заново, кандидат берётся тем же именем в новой
+    геометрии и проверяется заново. Валиден — рост принимается (проход
+    начинается сначала); иначе — None.
     """
     cx = rect[0] + rect[2] / 2.0
     cy = rect[1] + rect[3] / 2.0
@@ -358,25 +385,33 @@ def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
     ci, ri = _cell_of(state, cx, cy)
     cw = state['widths'][ci]
     ch = state['heights'][ri]
-    if lab['w'] <= cw + EPS and lab['h'] <= ch + EPS:
-        return None                     # ячейка уже не меньше плашки
-    grown = dict(state)
-    wl = list(state['widths'])
-    hl = list(state['heights'])
-    wl[ci] = max(cw, lab['w'])
-    hl[ri] = max(ch, lab['h'])
-    grown['widths'] = wl
-    grown['heights'] = hl
-    geo2 = geometry(grown, diagram, grid, items)
-    for name2, rect2 in candidates(lab, geo2):
-        if name2 != name:
-            continue
-        if _valid(rect2, geo2, {})[0]:
-            return {'id': lab['id'], 'kind': lab['kind'],
-                    'text': lab['text'], 'place': name,
-                    'cell': (ci, ri), 'from': (cw, ch),
-                    'to': (wl[ci], hl[ri])}
-        return None
+    add_w = max(0.0, lab['w'] - cw)     # ячейка меньше плашки — растём до неё
+    add_h = max(0.0, lab['h'] - ch)
+    if add_w <= EPS and add_h <= EPS:
+        add_w, add_h = _conflict_growth(rect, geo)   # ячейка мала под конфликт
+        if add_w <= EPS and add_h <= EPS:
+            return None
+    options = [(add_w, add_h)]
+    if add_w > EPS and add_h > EPS:     # оба направления — пробуем по одному
+        options += [(add_w, 0.0), (0.0, add_h)]
+    for dw, dh in options:
+        grown = dict(state)
+        wl = list(state['widths'])
+        hl = list(state['heights'])
+        wl[ci] = cw + dw
+        hl[ri] = ch + dh
+        grown['widths'] = wl
+        grown['heights'] = hl
+        geo2 = geometry(grown, diagram, grid, items)
+        for name2, rect2 in candidates(lab, geo2):
+            if name2 != name:
+                continue
+            if _valid(rect2, geo2, {})[0]:
+                return {'id': lab['id'], 'kind': lab['kind'],
+                        'text': lab['text'], 'place': name,
+                        'cell': (ci, ri), 'from': (cw, ch),
+                        'to': (wl[ci], hl[ri])}
+            break
     return None
 
 
