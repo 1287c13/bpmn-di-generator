@@ -159,9 +159,12 @@ class Diagram:
         self.di_shapes = {}
         self.di_lanes = {}
         self.di_edges = {}
+        self.participants = {}
         self._parse_process(root)
         self._parse_message_flows(root)
+        self._parse_participants(root)
         self._parse_di(root)
+        self._order_lanes()
 
     def _parse_process(self, root):
         process = root.find('bpmn:process', NS)
@@ -232,10 +235,6 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
-        self._node_lane = {}
-        for idx, lane in enumerate(self.lanes):
-            for nid in lane['nodes']:
-                self._node_lane[nid] = idx
 
     def _parse_message_flows(self, root):
         """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""
@@ -248,6 +247,20 @@ class Diagram:
                     'source': el.get('sourceRef'),
                     'target': el.get('targetRef'),
                 }
+
+    def _parse_participants(self, root):
+        """Участники (пулы) из <bpmn:collaboration>: id → processRef."""
+        for el in root.iter():
+            if _local(el.tag) == 'participant':
+                pid = el.get('id')
+                if pid is None:
+                    continue
+                self.participants[pid] = {
+                    'id': pid,
+                    'name': el.get('name') or '',
+                    'processRef': el.get('processRef'),
+                }
+        self.participant_ids = set(self.participants)
 
     def _parse_di(self, root):
         for el in root.iter():
@@ -271,7 +284,7 @@ class Diagram:
                         data['label_y'] = float(lb.get('y'))
                         data['label_w'] = float(lb.get('width'))
                         data['label_h'] = float(lb.get('height'))
-                if ref in self.lane_ids or ref.startswith('Participant'):
+                if ref in self.lane_ids or ref in self.participant_ids:
                     self.di_lanes[ref] = data
                 else:
                     self.di_shapes[ref] = data
@@ -293,6 +306,39 @@ class Diagram:
                             'h': float(lb.get('height')),
                         }
                 self.di_edges[ref] = data
+
+    def _order_lanes(self):
+        """Дорожки — в порядке геометрии исходной схемы: сверху вниз по DI.
+
+        Роль (строка сетки) — дорожка, как она нарисована в исходнике: порядок
+        <bpmn:lane> в laneSet произволен (экспортёр вправе перечислить дорожки
+        снизу вверх), поэтому дорожки упорядочиваются по y фигуры дорожки в DI
+        (устойчиво: при равных y — порядок laneSet). Геометрии дорожек в DI
+        нет — остаётся порядок laneSet. После сортировки пересобирается
+        индекс «узел → дорожка».
+        """
+        ys = [self.di_lanes.get(lane['id'], {}).get('y')
+              for lane in self.lanes]
+        if len(self.lanes) > 1 and all(y is not None for y in ys):
+            order = sorted(range(len(self.lanes)), key=lambda i: (ys[i], i))
+            self.lanes = [self.lanes[i] for i in order]
+        self._node_lane = {}
+        for idx, lane in enumerate(self.lanes):
+            for nid in lane['nodes']:
+                self._node_lane[nid] = idx
+
+    def pool_participant(self):
+        """Участник (пул) раскладываемого процесса — по processRef в collaboration.
+
+        В collaboration участников может быть несколько (пулы других процессов
+        и «чёрные ящики» без процесса); рамку пула получает только участник,
+        ссылающийся на раскладываемый процесс (process_id). Нет такого
+        участника — пула в DI не будет, дорожки пишутся как есть.
+        """
+        for pid, part in self.participants.items():
+            if part.get('processRef') == self.process_id:
+                return pid
+        return None
 
     def lane_index(self, node_id):
         """Индекс дорожки (0-based) для узла, либо None."""
@@ -525,7 +571,8 @@ def element_size(diagram, eid):
 
 
 def role_of(diagram, eid):
-    """Роль элемента — номер его дорожки в laneSet (с 1)."""
+    """Роль элемента — номер его дорожки (с 1): дорожки упорядочены по
+    геометрии исходника сверху вниз (см. Diagram._order_lanes)."""
     idx = diagram.lane_index(eid)
     return None if idx is None else idx + 1
 
@@ -533,13 +580,14 @@ def role_of(diagram, eid):
 def assign_roles(diagram, elems, branch):
     """Роли (дорожки) элементов структуры — правило P4 (шаг 4).
 
-    База — дорожка laneSet, в которой элемент перечислен (flowNodeRef).
+    База — дорожка (своя по flowNodeRef; дорожки упорядочены сверху вниз по
+    геометрии исходника — Diagram._order_lanes).
     События и шлюзы переназначаются: если ветка элемента совпадает с
     веткой ПЕРВОГО входящего источника (<bpmn:incoming> в порядке XML;
     затем виртуальные — link throw пары «ловит генерирующую» и хозяин
     boundary), роль = роль этого источника (из кэша — если источник сам
-    переназначен, — иначе его дорожка laneSet); значение кэшируется и
-    передаётся дальше по цепочке. Иначе — своя дорожка laneSet. Обход — в
+    переназначен, — иначе его дорожка); значение кэшируется и
+    передаётся дальше по цепочке. Иначе — своя дорожка. Обход — в
     порядке XML.
     """
     pairs = link_pairs(diagram, elems)
@@ -2719,9 +2767,11 @@ def pool_shapes(diagram, items, geom):
       * содержимое отстоит от линий пула и дорожек на POOL_PAD: рамка
         дорожек — габарит содержимого плюс POOL_PAD со всех сторон;
       * пул — рамка дорожек плюс шапка POOL_HEADER слева (полоса имени
-        участника, как в исходных схемах).
-    Возвращает {'laneSet': {...}, lane_id: {...}} — ключ 'laneSet'
-    соответствует фигуре Participant в DI-слое (generate_di_layer_xml).
+        участника, как в исходных схемах); рамку пула получает только
+        участник раскладываемого процесса (pool_participant) — пулы других
+        процессов и «чёрные ящики» не трогаем.
+    Возвращает {id участника: {...}, lane_id: {...}} — ключи совпадают с
+    bpmnElement фигур DI-слоя (generate_di_layer_xml).
     """
     if not diagram.lanes:
         return {}
@@ -2756,9 +2806,12 @@ def pool_shapes(diagram, items, geom):
     bounds.append(ys1 + POOL_PAD)
     lane_x = xs0 - POOL_PAD
     lane_w = (xs1 - xs0) + 2 * POOL_PAD
-    out = {'laneSet': {'x': lane_x - POOL_HEADER, 'y': bounds[0],
-                       'w': lane_w + POOL_HEADER,
-                       'h': bounds[-1] - bounds[0]}}
+    out = {}
+    pool = diagram.pool_participant()
+    if pool is not None:
+        out[pool] = {'x': lane_x - POOL_HEADER, 'y': bounds[0],
+                     'w': lane_w + POOL_HEADER,
+                     'h': bounds[-1] - bounds[0]}
     for k, lane in enumerate(diagram.lanes):
         out[lane['id']] = {'x': lane_x, 'y': bounds[k],
                            'w': lane_w, 'h': bounds[k + 1] - bounds[k]}
@@ -2897,7 +2950,10 @@ class BpmnXmlManager:
         """Применить DI-словарь и вернуть XML (текст).
 
         di_layer = {'shapes': {id: {x, y, w, h, label?}}, 'edges': {id:
-        {waypoints, label?}}}; ключ 'laneSet' — фигура Participant (пул).
+        {waypoints, label?}}}; ключи фигур — bpmnElement как в XML (элементы,
+        артефакты, пул — Participant раскладываемого процесса, дорожки).
+        Фигуры, которых нет в di_layer (пулы других процессов, второй
+        процесс), остаются со старыми координатами.
         Для фигур обновляются dc:Bounds и (если задана) BPMNLabel; для
         рёбер — waypoints (перед BPMNLabel) и подпись.
         """
@@ -2906,8 +2962,7 @@ class BpmnXmlManager:
         ns = self.namespaces
         for shape in self.root.findall('.//bpmndi:BPMNShape', ns):
             ref = shape.attrib['bpmnElement']
-            key = 'laneSet' if 'Participant' in ref else ref
-            data = di_layer['shapes'].get(key)
+            data = di_layer['shapes'].get(ref)
             if data is None:
                 continue
             self._set_bounds(shape, data)

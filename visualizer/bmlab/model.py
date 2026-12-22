@@ -42,9 +42,12 @@ class Diagram:
         self.di_shapes = {}
         self.di_lanes = {}
         self.di_edges = {}
+        self.participants = {}
         self._parse_process(root)
         self._parse_message_flows(root)
+        self._parse_participants(root)
         self._parse_di(root)
+        self._order_lanes()
 
     def _parse_process(self, root):
         process = root.find('bpmn:process', NS)
@@ -104,10 +107,6 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
-        self._node_lane = {}
-        for idx, lane in enumerate(self.lanes):
-            for nid in lane['nodes']:
-                self._node_lane[nid] = idx
 
     def _parse_message_flows(self, root):
         """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""
@@ -120,6 +119,20 @@ class Diagram:
                     'source': el.get('sourceRef'),
                     'target': el.get('targetRef'),
                 }
+
+    def _parse_participants(self, root):
+        """Участники (пулы) из <bpmn:collaboration>: id → processRef."""
+        for el in root.iter():
+            if _local(el.tag) == 'participant':
+                pid = el.get('id')
+                if pid is None:
+                    continue
+                self.participants[pid] = {
+                    'id': pid,
+                    'name': el.get('name') or '',
+                    'processRef': el.get('processRef'),
+                }
+        self.participant_ids = set(self.participants)
 
     def _parse_di(self, root):
         for el in root.iter():
@@ -143,7 +156,7 @@ class Diagram:
                         data['label_y'] = float(lb.get('y'))
                         data['label_w'] = float(lb.get('width'))
                         data['label_h'] = float(lb.get('height'))
-                if ref in self.lane_ids or ref.startswith('Participant'):
+                if ref in self.lane_ids or ref in self.participant_ids:
                     self.di_lanes[ref] = data
                 else:
                     self.di_shapes[ref] = data
@@ -155,6 +168,26 @@ class Diagram:
                 for wp in el.findall('di:waypoint', NS):
                     waypoints.append((float(wp.get('x')), float(wp.get('y'))))
                 self.di_edges[ref] = {'waypoints': waypoints}
+
+    def _order_lanes(self):
+        """Дорожки — в порядке геометрии исходной схемы: сверху вниз по DI.
+
+        Роль (строка сетки) — дорожка, как она нарисована в исходнике: порядок
+        <bpmn:lane> в laneSet произволен (экспортёр вправе перечислить дорожки
+        снизу вверх), поэтому дорожки упорядочиваются по y фигуры дорожки в DI
+        (устойчиво: при равных y — порядок laneSet). Геометрии дорожек в DI
+        нет — остаётся порядок laneSet. После сортировки пересобирается
+        индекс «узел → дорожка».
+        """
+        ys = [self.di_lanes.get(lane['id'], {}).get('y')
+              for lane in self.lanes]
+        if len(self.lanes) > 1 and all(y is not None for y in ys):
+            order = sorted(range(len(self.lanes)), key=lambda i: (ys[i], i))
+            self.lanes = [self.lanes[i] for i in order]
+        self._node_lane = {}
+        for idx, lane in enumerate(self.lanes):
+            for nid in lane['nodes']:
+                self._node_lane[nid] = idx
 
     def lane_index(self, node_id):
         """Индекс дорожки (0-based) для узла, либо None."""
