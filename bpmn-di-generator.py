@@ -195,6 +195,7 @@ class Diagram:
                         link = child.find('bpmn:linkEventDefinition', NS)
                         if link is not None:
                             self.nodes[nid]['link'] = link.get('name') or ''
+                    self._parse_data_associations(child, nid)
                     if tag in CONTAINER_TAGS:
                         walk(child, nid)
                 elif tag == 'sequenceFlow':
@@ -235,6 +236,40 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
+
+    def _parse_data_associations(self, node, owner_id):
+        """Привязки артефактов данными: dataInput/dataOutputAssociation.
+
+        BPMN: `dataOutputAssociation` — элемент отдаёт данные (артефакт —
+        адресат, `<targetRef>`; источник по умолчанию — сам элемент),
+        `dataInputAssociation` — получает (артефакт — источник,
+        `<sourceRef>`; приёмник по умолчанию — сам элемент). Для раскладки
+        это такая же привязка артефакта к элементу, как `<bpmn:association>`
+        (артефакт — в кольцо элемента, линия — ассоциация): кладём в
+        `associations` под своим id — DI-писатель находит ребро по
+        `bpmnElement` (у data-ассоциаций в DI своё ребро).
+        Отсутствующая сторона берётся по умолчанию (владелец); нет ни одной
+        стороны — привязки нет.
+        """
+        for child in node:
+            tag = _local(child.tag)
+            if tag not in ('dataInputAssociation', 'dataOutputAssociation'):
+                continue
+            aid = child.get('id')
+            if not aid:
+                continue
+            src = child.findtext('bpmn:sourceRef', default=None, namespaces=NS)
+            tgt = child.findtext('bpmn:targetRef', default=None, namespaces=NS)
+            if tag == 'dataOutputAssociation':
+                src = src or owner_id          # по умолчанию — сам элемент
+            else:                              # dataInputAssociation
+                tgt = tgt or owner_id          # по умолчанию — сам элемент
+            if not src or not tgt:
+                continue
+            self.associations[aid] = {
+                'id': aid, 'name': child.get('name') or '',
+                'source': src.strip(), 'target': tgt.strip(),
+            }
 
     def _parse_message_flows(self, root):
         """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""

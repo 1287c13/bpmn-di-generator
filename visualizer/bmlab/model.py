@@ -69,6 +69,7 @@ class Diagram:
                     }
                     if tag == 'subProcess':
                         walk(child, nid)
+                    self._parse_data_associations(child, nid)
                 elif tag == 'sequenceFlow':
                     fid = child.get('id')
                     self.flows[fid] = {
@@ -107,6 +108,36 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
+
+    def _parse_data_associations(self, node, owner_id):
+        """Привязки артефактов данными: dataInput/dataOutputAssociation.
+
+        То же правило, что в прототипе (`Diagram._parse_data_associations`):
+        `dataOutputAssociation` — элемент отдаёт данные (артефакт — адресат
+        `<targetRef>`, источник по умолчанию — сам элемент),
+        `dataInputAssociation` — получает (артефакт — источник `<sourceRef>`,
+        приёмник по умолчанию — сам элемент). Для раскладки это такая же
+        привязка артефакта к элементу, как `<bpmn:association>`.
+        """
+        for child in node:
+            tag = _local(child.tag)
+            if tag not in ('dataInputAssociation', 'dataOutputAssociation'):
+                continue
+            aid = child.get('id')
+            if not aid:
+                continue
+            src = child.findtext('bpmn:sourceRef', default=None, namespaces=NS)
+            tgt = child.findtext('bpmn:targetRef', default=None, namespaces=NS)
+            if tag == 'dataOutputAssociation':
+                src = src or owner_id
+            else:
+                tgt = tgt or owner_id
+            if not src or not tgt:
+                continue
+            self.associations[aid] = {
+                'id': aid, 'name': child.get('name') or '',
+                'source': src.strip(), 'target': tgt.strip(),
+            }
 
     def _parse_message_flows(self, root):
         """Потоки сообщений — в <bpmn:collaboration> (порядок XML)."""

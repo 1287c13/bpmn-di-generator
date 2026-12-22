@@ -977,17 +977,19 @@ collaboration). На 21.12.2026 **рабочая копия `examples/2/2.bpmn` 
 
 Найденные ошибки и блокеры (B1–B2; всё — про общий алгоритм):
 
-* **B1. Артефакты и второй процесс.** `DataObjectReference_1..5` разобраны, но
-  привязаны через `dataInputAssociation`/`dataOutputAssociation` — алгоритм
-  ищет только `bpmn:association` → ни один не попадает в кольцо/раскладку.
+* **B1. Артефакты и второй процесс.** Привязки данными (`dataInputAssociation`
+  / `dataOutputAssociation`) — **исправлено 22.12.2026** (см. «Исправлено»
+  ниже): 5 объектов данных попадают в кольца/раскладку. Осталось:
   `TextAnnotation_1` и `Association_1` лежат в `<bpmn:collaboration>` —
   `_parse_process` обходит только `bpmn:process` → не видны. `Association_2
-  (Activity_16 → Metodika)` игнорируется (цель — не артефакт).
-  `dataStoreReference` и `group` не разбираются. Второй процесс `Proc_Ocenka`
+  (Activity_17 → Metodika)` игнорируется (цель — не артефакт).
+  `dataStoreReference` (`DataStoreReference_1` «АИС Убытки») и `group`
+  (`Group_1`) не разбираются. Второй процесс `Proc_Ocenka`
   (8 узлов, 8 flow, `Lane_5`, `DataObjectReference_6`) не разбирается:
   `root.find('bpmn:process')` берёт первый — заявленное ограничение («на схеме
-  один процесс»), но пример его нарушает. `Flow_44 → Participant_Bank` молча
-  пропускается `route_message_flows` (цель — не бокс); `Lane_5`,
+  один процесс»), но пример его нарушает. `Flow_45 → Participant_Bank` молча
+  пропускается `route_message_flows` (цель — не бокс); `Flow_57`
+  (`Activity_28 → WaitConclusion`) — источник во втором процессе; `Lane_5`,
   `DataObjectReference_6` и фигуры второго процесса остаются со старыми
   координатами (DI-писатель не трогает то, чего нет в `di_layer`).
 * **B2. Шаг 7: подпись элемента у края сетки — «нет места»** (всплыло после
@@ -1138,6 +1140,40 @@ association), частью — недоделанный разбор. Расши
 «ствола», вход×выход на одной стороне шлюза (`rb`+`bl`) больше не
 возникает (было 5 наложений), `Flow_17` остаётся `rl` (шлюз и
 `WaitConclusion` остаются в одной строке).
+
+Исправлено (22.12.2026, третьей задачей): B1 — часть «привязки данными»
+(объём выбран пользователем: «небольшой, несвязный и максимально
+фундаментальный» — только уровень модели, без правил раскладки). В
+`Diagram._parse_process` (`walk` по узлам) добавлен
+`_parse_data_associations(node, owner_id)`: `dataOutputAssociation` — элемент
+отдаёт данные (артефакт — `<targetRef>`, источник по умолчанию — владелец),
+`dataInputAssociation` — получает (артефакт — `<sourceRef>`, приёмник по
+умолчанию — владелец); запись кладётся в `diagram.associations[aid]` под
+своим id (`{id, name, source, target}`) — для раскладки это такая же привязка
+«элемент ↔ артефакт», как `association`; DI-писатель находит ребро по
+`bpmnElement` (у data-ассоциаций своё ребро `DataOutputAssociation_*_di`).
+То же в `bmlab/model.py` (`_parse_data_associations`). Правила шагов 3–8 не
+менялись. `examples/2` (HEAD): в модели 6 data-ассоциаций + `Association_2`;
+привязаны 4 артефакта процесса (`Activity_2` ↔ `DataObjectReference_1`,
+`Activity_3` ↔ `DataObjectReference_2`, `Activity_17` ↔
+`DataObjectReference_4`, `Activity_22` ↔ `DataObjectReference_5`) и 1 в
+`transaction` `Activity_10` (`Activity_12` ↔ `DataObjectReference_3`);
+`DataOutputAssociation_2` (`Activity_2` → `DataStoreReference_1`) и
+`Association_2` (`Activity_17 → Metodika`) пропускаются — конец не артефакт;
+кольца/ячейки выросли (`Activity_2` 240×236, `Activity_3` 204×200,
+`Activity_17` 266×262, `Activity_22` 240×236, `Activity_12` 204×200);
+шаги 3–5 процесса — 592 сдвига, артефакты разведены (`DataObjectReference_1`
+(551, 355.4), `_2` (782, 364.4), `_4` (2691.2, 1287.2), `_5` (3445.4,
+1287.2); в `Activity_10` — `_3` (140, 140.4)); шаг 6 — ассоциации
+`DataOutputAssociation_1` `(578,346)→(578,355.4)`, `DataInputAssociation_1`
+`(800,346)→(800,364.4)`, `DataOutputAssociation_3` `(2733.2,1271.2)→
+(2733.2,1287.2)`, `DataOutputAssociation_4` `(3472.4,1271.2)→
+(3472.4,1287.2)`, `DataInputAssociation_2` `(158,140)→(158,140.4)`.
+Общий отказ `examples/2` не изменился (B2 `StartEvent_2`; процесс с
+заглушкой — `labels: no place for Flow_11 'имущество'`). `examples/1` — DI
+байт-в-байт (35 148 Б): data-ассоциаций в примере нет. Доки: `readme.md`
+(«Ограничения» — привязка артефакта ассоциацией или данными, что не
+разбирается), `pseudocode/step-03` (привязка артефакта).
 
 Всплыло на синтетической пробе (22.12.2026; НЕ исправлено, в бэклог не
 заведено — на решение пользователя): на минимальной схеме-цепочке
@@ -1410,7 +1446,9 @@ transaction `no place for StartEvent_2`).
    **список ошибок и блокеров по `examples/2/2.bpmn` — секция «Проверка
    алгоритма на `examples/2/2.bpmn`» выше (B1–B2): чинить ОБЩИЙ алгоритм
    строго по исходным правилам, без костылей и без новых проходов**
-   (B1 — артефакты/второй процесс; B2 — подпись элемента у края сетки;
+   (B1 — артефакты/второй процесс: привязки данными исправлены 22.12.2026,
+   осталось collaboration-артефакты, `dataStoreReference`/`group`, второй
+   процесс; B2 — подпись элемента у края сетки;
    бывшие B1/B3 — порядок дорожек и пул своего Participant — исправлены
    22.12.2026; бывший B1 — наложение отрезков линий (сжатие не меняет
    геометрию стрелки) — исправлен 22.12.2026, см. «Исправлено»; открытый
