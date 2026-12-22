@@ -269,6 +269,9 @@ Task_4, Task_5, Task_10 → ?5, ?8 → Task_3, Task_6, Task_8 → Task_8.1 → ?
   роли, размеры-заглушки из DI, сетка `(s,b)×(r,b)`, резервы, постановка,
   интерполяция состояний; артефакты — `element_artifacts` (привязка по
   ассоциациям, `ring`, ориентация) и `artifact_rects` (место в кольце);
+  разбор привязок — `model.Diagram._parse_data_associations`
+  (`dataInputAssociation` / `dataOutputAssociation` — та же привязка
+  «элемент ↔ артефакт», что `association`; в прототипе — `Diagram`, там же);
 * иллюстрация: `visualizer/step3_gif.py` (SVG → headless Chrome → GIF;
   запуск `python visualizer/step3_gif.py`, режим сверки
   `python visualizer/step3_gif.py --probe`); сетка двух тонов — основная
