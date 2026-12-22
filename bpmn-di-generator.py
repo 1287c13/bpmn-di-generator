@@ -1113,31 +1113,25 @@ def _seg_hits_rect(p, q, rect, eps=EPS):
 
 
 def grid_flow_type(fd, pos):
-    """Тип стрелки — лестница A6 по текущим c/r (как шаг 4, по прототипу).
+    """Тип стрелки — заморожен с шага 4: сжатие не меняет геометрию стрелки.
 
-    Тип не заморожен: при сдвиге взаимное положение концов меняется, и
-    стрелка берёт каноническую форму для нового положения (пример:
-    `?10 → Task_9` после подъёма Task_9 в одну строку со шлюзом — уже
-    `rl`, а не `bl`: `bl` уводил бы вертикаль вверх внутрь бокса шлюза).
+    Тип (`fd['type']`) и ломаная — те же, что посчитал шаг 4 (лестница A6 и
+    хендлы сторон, `route_sequence_flows`): сдвиг элемента двигает только
+    его точку крепления, форма стрелки остаётся прежней.
+
+    Единственное допустимое изменение — удаление вертикального звена при
+    вертикальном сжатии: цель пришла в строку источника (`r(s) == r(t)`),
+    вертикаль не нужна — стрелка становится прямой (`rl` вправо, `tt`
+    иначе). Любое другое изменение геометрии (новый излом, другая сторона
+    крепления) — невалидный шаг сжатия: каноническая ломаная замороженного
+    типа даёт диагональ или задевает бокс, и сдвиг отбрасывает `valid_grid`.
     """
     cs, rs = pos[fd['src']]
     ct, rt = pos[fd['tgt']]
-    right = cs < ct
-    down = rs < rt
-    up = rs > rt
-    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
-        return 'bl'
-    if right and down:
-        return 'rt'
-    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
-        return 'rb'
-    if right and up:
-        return 'tl'
-    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
-        return 'bb'
-    if not right:
-        return 'tt'
-    return 'rl'
+    t = fd['type']
+    if t in ('bl', 'tl', 'rb', 'rt') and rs == rt:
+        return 'rl' if cs < ct else 'tt'
+    return t
 
 
 def grid_waypoints(fd, t, boxes, ys, pos):
@@ -1170,8 +1164,9 @@ def grid_waypoints(fd, t, boxes, ys, pos):
 def derive_grid(state):
     """Боксы элементов и ломаные стрелок по текущей сетке (чистая функция).
 
-    Тип каждой стрелки — лестница A6 по текущим c/r (grid_flow_type); на
-    исходной раскладке он совпадает с типом шага 4.
+    Тип каждой стрелки — замороженный тип шага 4 (`grid_flow_type`): форма
+    стрелки при сжатии не меняется, кроме удаления вертикального звена,
+    когда цель пришла в строку источника.
     """
     xs = offsets(state['widths'])
     ys = offsets(state['heights'])
@@ -1222,8 +1217,10 @@ def valid_grid(state, boxes, flows):
 def build_state(grid, items, diagram, flows, widths, heights):
     """Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки.
 
-    В flow_defs — входы лестницы A6: шлюз ли конец (`gw_*`) и его первая
-    исходящая связь (`first_*`, «верхняя ветка»).
+    В flow_defs — замороженный тип стрелки шага 4 (`type`; сжатие геометрию
+    стрелки не меняет — `grid_flow_type`) и входы лестницы A6 для справки:
+    шлюз ли конец (`gw_*`) и его первая исходящая связь (`first_*`,
+    «верхняя ветка»).
     """
     pos = {}
     for it in items:
@@ -2015,30 +2012,21 @@ def place_labels(state, diagram, grid, items):
 # ============================================================================
 
 def flow_type_geo(fd, boxes):
-    """A6 по чистым координатам: right/down/up — по центрам боксов.
+    """Тип стрелки — заморожен с шага 4 (то же правило, что `grid_flow_type`).
 
-    Та же лестница, что шаг 5 (grid_flow_type), но c/r-номера сетки
-    заменены сравнением координат.
+    Аналог `grid_flow_type` в чистых координатах: сжатие полос не меняет
+    геометрию стрелки; единственное допустимое изменение — удаление
+    вертикального звена, когда концы легли на одну горизонталь (центры
+    боксов совпали по y) — стрелка становится прямой (`rl` вправо, `tt`
+    иначе).
     """
+    t = fd['type']
     bs, bt = boxes[fd['src']], boxes[fd['tgt']]
-    cx_s, cx_t = bs[0] + bs[2] / 2.0, bt[0] + bt[2] / 2.0
-    cy_s, cy_t = bs[1] + bs[3] / 2.0, bt[1] + bt[3] / 2.0
-    right = cx_s < cx_t
-    down = cy_s < cy_t
-    up = cy_s > cy_t
-    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
-        return 'bl'
-    if right and down:
-        return 'rt'
-    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
-        return 'rb'
-    if right and up:
-        return 'tl'
-    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
-        return 'bb'
-    if not right:
-        return 'tt'
-    return 'rl'
+    cy_s = bs[1] + bs[3] / 2.0
+    cy_t = bt[1] + bt[3] / 2.0
+    if t in ('bl', 'tl', 'rb', 'rt') and abs(cy_s - cy_t) < EPS:
+        return 'rl' if (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) else 'tt'
+    return t
 
 
 def waypoints_geo(fd, t, boxes):

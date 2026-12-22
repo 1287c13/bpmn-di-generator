@@ -49,30 +49,20 @@ MAX_ROUNDS = 25                 # предохранитель внешнего 
 # --- 8a. Чистые координаты: лестница типов и ломаные по координатам -----------
 
 def flow_type(fd, boxes):
-    """A6 по чистым координатам: right/down/up — по центрам боксов.
+    """Тип стрелки — заморожен с шага 4 (то же правило, что compress5.flow_type).
 
-    Та же лестница, что шаг 5 (compress5.flow_type), но c/r-номера сетки
-    заменены сравнением координат.
+    Сжатие полос геометрию стрелки не меняет; единственное допустимое
+    изменение — удаление вертикального звена, когда концы легли на одну
+    горизонталь (центры боксов совпали по y) — стрелка становится прямой
+    (`rl` вправо, `tt` иначе).
     """
+    t = fd['type']
     bs, bt = boxes[fd['src']], boxes[fd['tgt']]
-    cx_s, cx_t = bs[0] + bs[2] / 2.0, bt[0] + bt[2] / 2.0
-    cy_s, cy_t = bs[1] + bs[3] / 2.0, bt[1] + bt[3] / 2.0
-    right = cx_s < cx_t
-    down = cy_s < cy_t
-    up = cy_s > cy_t
-    if right and down and fd['gw_src'] and fd['id'] != fd['first_src']:
-        return 'bl'
-    if right and down:
-        return 'rt'
-    if right and up and fd['gw_tgt'] and fd['id'] != fd['first_tgt']:
-        return 'rb'
-    if right and up:
-        return 'tl'
-    if fd['gw_src'] and fd['gw_tgt'] and fd['id'] != fd['first_src']:
-        return 'bb'
-    if not right:
-        return 'tt'
-    return 'rl'
+    cy_s = bs[1] + bs[3] / 2.0
+    cy_t = bt[1] + bt[3] / 2.0
+    if t in ('bl', 'tl', 'rb', 'rt') and abs(cy_s - cy_t) < EPS:
+        return 'rl' if (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) else 'tt'
+    return t
 
 
 def waypoints(fd, t, boxes):
