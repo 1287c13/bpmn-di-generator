@@ -40,6 +40,9 @@ CORRIDOR_MIN = 8.0      # g — пустой коридор (базовый ра
 GROUP_PAD = 10.0        # отступ рамки группы от её элементов: рамка группы —
                         # такой же объект кольца резерва, как артефакт
                         # (см. Ring.need_frame)
+BOUNDARY_INSET = 13.0   # пограничное событие: центр — на нижней стороне
+                        # хозяина, в 13 от его правого угла (как в исходных
+                        # схемах bpmn.io: круг на границе задачи)
 
 # --- шаг 3: размеры по тексту ------------------------------------------------
 TEXT_PAD = 10.0           # поле вокруг имени задачи внутри фигуры
@@ -343,7 +346,15 @@ class Diagram:
         `bpmnElement` (у data-ассоциаций в DI своё ребро).
         Отсутствующая сторона берётся по умолчанию (владелец); нет ни одной
         стороны — привязки нет.
+
+        Ссылка на `<bpmn:property>` внутри элемента (заглушка экспортёра
+        bpmn-js: `__targetRef_placeholder` и т.п.) — это сам элемент-владелец
+        этой заглушки: dataInputAssociation `<targetRef>Property_x` так же
+        привязывает артефакт к элементу, как `<targetRef>Element_id>`.
+        Без этого артефакт оставался ни к чему не привязанным и «висел» в
+        схеме неразложенным.
         """
+        props = {p.get('id') for p in node.findall('bpmn:property', NS)}
         for child in node:
             tag = _local(child.tag)
             if tag not in ('dataInputAssociation', 'dataOutputAssociation'):
@@ -353,6 +364,10 @@ class Diagram:
                 continue
             src = child.findtext('bpmn:sourceRef', default=None, namespaces=NS)
             tgt = child.findtext('bpmn:targetRef', default=None, namespaces=NS)
+            if src is not None and src.strip() in props:
+                src = owner_id                 # property-заглушка элемента
+            if tgt is not None and tgt.strip() in props:
+                tgt = owner_id
             if tag == 'dataOutputAssociation':
                 src = src or owner_id          # по умолчанию — сам элемент
             else:                              # dataInputAssociation
@@ -720,30 +735,25 @@ def assign_roles(diagram, elems, branch):
 
     База — дорожка (своя по flowNodeRef; дорожки упорядочены сверху вниз по
     геометрии исходника — Diagram._order_lanes).
-    События и шлюзы переназначаются: если ветка элемента совпадает с
-    веткой ПЕРВОГО входящего источника (<bpmn:incoming> в порядке XML;
-    затем виртуальные — link throw пары «ловит генерирующую» и хозяин
-    boundary), роль = роль этого источника (из кэша — если источник сам
-    переназначен, — иначе его дорожка); значение кэшируется и
-    передаётся дальше по цепочке. Иначе — своя дорожка. Обход — в
-    порядке XML.
+    Шлюзы переназначаются: если ветка шлюза совпадает с веткой ПЕРВОГО
+    входящего источника (<bpmn:incoming> в порядке XML), роль = роль этого
+    источника (из кэша — если источник сам переназначен, — иначе его
+    дорожка); значение кэшируется и передаётся дальше по цепочке. Иначе —
+    своя дорожка. Обход — в порядке XML.
+
+    События остаются в СВОЕЙ дорожке (laneSet, как нарисовано в исходнике):
+    роль события не переназначается — событие принадлежит своей дорожке
+    (в т.ч. приём link-пары «Блок расчёта»).
     """
-    pairs = link_pairs(diagram, elems)
-    back = {c: t for t, c in pairs.items()}
     cache = {}
     roles = {}
     for eid in elems:                      # порядок XML
         node = diagram.nodes[eid]
         base = role_of(diagram, eid)
         role = base
-        if 'Event' in node['tag'] or 'Gateway' in node['tag']:
+        if 'Gateway' in node['tag']:
             srcs = [diagram.flows[f]['source'] for f in node['incoming']
                     if f in diagram.flows]
-            if eid in back:                # link catch ← link throw пары
-                srcs.append(back[eid])
-            host = node.get('attached')
-            if host:                       # boundary ← его хозяин
-                srcs.append(host)
             if srcs and branch.get(eid) is not None \
                     and branch.get(eid) == branch.get(srcs[0]):
                 src_role = cache.get(srcs[0]) or role_of(diagram, srcs[0])
@@ -1090,6 +1100,7 @@ def build_network(diagram, sp_id=None):
         items.append({
             'id': eid,
             'tag': diagram.nodes[eid]['tag'],
+            'attached': diagram.nodes[eid].get('attached'),
             'branch': branch[eid],
             'step': step[eid],
             'role': roles[eid],
@@ -1134,11 +1145,16 @@ def place(grid, item, widths=None, heights=None):
     Элемент занимает слот (step, branch, role): столбец (step, branch) и
     строка (role, branch) — коридоры ветки — обязаны стать не меньше
     требуемой ячейки элемента (max по уже размещённым).
+
+    Пограничное событие своей ячейки не занимает — оно стоит на границе
+    хозяина (attach_box): место в сетке его не растит.
     """
-    ci, ri = grid.slot(item['step'], item['branch'], item['role'])
-    req_w, req_h = required_cell(item)
     widths = list(grid.widths if widths is None else widths)
     heights = list(grid.heights if heights is None else heights)
+    if item.get('attached'):
+        return widths, heights
+    ci, ri = grid.slot(item['step'], item['branch'], item['role'])
+    req_w, req_h = required_cell(item)
     widths[ci] = max(widths[ci], req_w)
     heights[ri] = max(heights[ri], req_h)
     return widths, heights
@@ -1190,6 +1206,30 @@ def element_box(it, grid, widths, heights):
     return (cx - it['w'] / 2.0, cy - it['h'] / 2.0, it['w'], it['h'])
 
 
+def attach_box(host_box, w, h):
+    """Габарит пограничного события: центр — на нижней стороне хозяина,
+    в BOUNDARY_INSET от его правого угла (круг на границе задачи, как в
+    исходных схемах bpmn.io). Своей ячейки у события нет."""
+    hx, hy, hw, hh = host_box
+    cx = hx + hw - BOUNDARY_INSET
+    cy = hy + hh
+    return (cx - w / 2.0, cy - h / 2.0, w, h)
+
+
+def item_boxes(items, grid, widths, heights):
+    """Габариты элементов структуры: обычный элемент — центр своей
+    ячейки-слота; пограничное событие — на границе хозяина (attach_box)."""
+    boxes = {}
+    for it in items:
+        if not it.get('attached'):
+            boxes[it['id']] = element_box(it, grid, widths, heights)
+    for it in items:
+        if it.get('attached'):
+            boxes[it['id']] = attach_box(boxes[it['attached']],
+                                         it['w'], it['h'])
+    return boxes
+
+
 def grid_coords(grid, it):
     """A2: c, r — номера столбца и строки сетки (1-based), как в прототипе."""
     return (grid.col_index[(it['step'], it['branch'])] + 1,
@@ -1235,6 +1275,10 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
     документа); связи, конец которых не в структуре (внутренние связи
     подпроцессов), пропускаются. Возвращает {flow_id: {'id', 'kind',
     'waypoints', 'label', 'name', 'type'}}; порядок ключей — порядок XML.
+
+    Пограничное событие стоит на границе хозяина (`attach_box`): его
+    исходящая ветка выходит из низа события вниз и идёт вбок к цели
+    ('bl' — цель правее события, 'br' — левее) — как в исходных схемах.
     """
     ext = []
     for it in items:
@@ -1242,6 +1286,7 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
         e['c'], e['r'] = grid_coords(grid, it)
         ext.append(e)
     by_id = {e['id']: e for e in ext}
+    boxes = item_boxes(items, grid, widths, heights)
     ys = offsets(heights)
     out = {}
     for fid, f in diagram.flows.items():
@@ -1249,10 +1294,16 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
         tgt = by_id.get(f['target'])
         if src is None or tgt is None:
             continue
-        a_type = arrow_type(diagram, src, tgt, fid)
-        first = handle(element_box(src, grid, widths, heights), a_type[0])
-        last = handle(element_box(tgt, grid, widths, heights), a_type[1])
-        if a_type in ('bl', 'tl'):
+        if src.get('attached'):
+            sb = boxes[src['id']]
+            tb = boxes[tgt['id']]
+            right = (tb[0] + tb[2] / 2.0) >= (sb[0] + sb[2] / 2.0)
+            a_type = 'bl' if right else 'br'
+        else:
+            a_type = arrow_type(diagram, src, tgt, fid)
+        first = handle(boxes[src['id']], a_type[0])
+        last = handle(boxes[tgt['id']], a_type[1])
+        if a_type in ('bl', 'tl', 'br'):
             wps = [first, (first[0], last[1]), last]
         elif a_type in ('rb', 'rt'):
             wps = [first, (last[0], first[1]), last]
@@ -1280,8 +1331,18 @@ def _seg_crosses_rect(p, q, rect, eps=1e-6):
     return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
 
 
-def _art_hits(rect, segs):
-    return any(_seg_crosses_rect(p, q, rect) for p, q in segs)
+def _art_blocked(rect, segs, space=SPACE):
+    """Габарит артефакта мешает линиям: пересекают или подходят ближе space.
+
+    Тот же клиренс, что у `valid_geo` шага 8 (SPACE): развод A14 обязан
+    отодвинуть артефакт от линии на SPACE — иначе геометрия после шага 4
+    не проходит valid шага 8, и полосное сжатие не идёт вовсе.
+    """
+    for p, q in segs:
+        if _seg_crosses_rect(p, q, rect) \
+                or rect_seg_dist(rect, p, q) < space - EPS:
+            return True
+    return False
 
 
 def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
@@ -1327,7 +1388,7 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
             art = pl['art']
             w, h = art['w'], art['h']
             x, y = pl['x'], pl['y']
-            if not _art_hits((x, y, w, h), segs):
+            if not _art_blocked((x, y, w, h), segs):
                 continue
             horiz = art['horizontal']
             # 1) сдвиг вдоль своей полосы кольца
@@ -1347,7 +1408,7 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
                     if c < lo - 1e-9 or c > hi + 1e-9:
                         continue
                     rect = (c, y, w, h) if horiz else (x, c, w, h)
-                    if not _art_hits(rect, segs):
+                    if not _art_blocked(rect, segs):
                         best = c
                         break
             if best is not None:
@@ -1362,7 +1423,7 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
             k = order.index(band)
             for nb in order[k + 1:] + order[:k]:
                 cand = ring.center(nb, w, h)
-                if not _art_hits((cand[0], cand[1], w, h), segs):
+                if not _art_blocked((cand[0], cand[1], w, h), segs):
                     pl['x'], pl['y'] = cand
                     break
         out[it['id']] = places
@@ -1417,10 +1478,12 @@ def grid_flow_type(fd, pos):
     крепления) — невалидный шаг сжатия: каноническая ломаная замороженного
     типа даёт диагональ или задевает бокс, и сдвиг отбрасывает `valid_grid`.
     """
+    t = fd['type']
+    if fd.get('from_boundary'):
+        return t                   # ветка пограничного события — своя форма
     cs, rs = pos[fd['src']]
     ct, rt = pos[fd['tgt']]
-    t = fd['type']
-    if t in ('bl', 'tl', 'rb', 'rt') and rs == rt:
+    if t in ('bl', 'tl', 'rb', 'rt', 'br') and rs == rt:
         return 'rl' if cs < ct else 'tt'
     return t
 
@@ -1434,7 +1497,7 @@ def grid_waypoints(fd, t, boxes, ys, pos):
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
     last = handle(tgt, t[1])
-    if t in ('bl', 'tl'):
+    if t in ('bl', 'tl', 'br'):
         wps = [first, (first[0], last[1]), last]
     elif t in ('rb', 'rt'):
         wps = [first, (last[0], first[1]), last]
@@ -1462,12 +1525,19 @@ def derive_grid(state):
     xs = offsets(state['widths'])
     ys = offsets(state['heights'])
     boxes = {}
+    att = state.get('attached', {})
     for it in state['items']:
+        if it['id'] in att:
+            continue                   # пограничное — ниже, от хозяина
         ci, ri = state['pos'][it['id']]
         cx = (xs[ci] + xs[ci + 1]) / 2.0
         cy = (ys[ri] + ys[ri + 1]) / 2.0
         boxes[it['id']] = (cx - it['w'] / 2.0, cy - it['h'] / 2.0,
                            it['w'], it['h'])
+    for it in state['items']:          # пограничное — на границе хозяина
+        if it['id'] in att:
+            boxes[it['id']] = attach_box(boxes[att[it['id']]],
+                                         it['w'], it['h'])
     flows = []
     for fd in state['flow_defs']:
         t = grid_flow_type(fd, state['pos'])
@@ -1492,9 +1562,12 @@ def valid_grid(state, boxes, flows):
             if o in (None, 'd'):
                 return False            # нулевой/диагональный отрезок
     ids = list(boxes)
+    att = state.get('attached', {})
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             if _rects_overlap(boxes[ids[i]], boxes[ids[j]]):
+                if att.get(ids[i]) == ids[j] or att.get(ids[j]) == ids[i]:
+                    continue               # пограничное на границе хозяина
                 return False
     for fl in flows:
         wps = fl['waypoints']
@@ -1516,9 +1589,14 @@ def build_state(grid, items, diagram, flows, widths, heights):
     pos = {}
     for it in items:
         pos[it['id']] = grid.slot(it['step'], it['branch'], it['role'])
+    attached = {it['id']: it['attached'] for it in items
+                if it.get('attached')}
+    for eid, host in attached.items():       # пограничное — в ячейке хозяина
+        pos[eid] = pos[host]
     req = {}
     for it in items:
-        req[it['id']] = required_cell(it)
+        req[it['id']] = (0.0, 0.0) if it.get('attached') \
+            else required_cell(it)
     # дорожка (роль) элемента: верхняя строка её диапазона — выше сдвиг
     # запрещён (элемент не может поменять дорожку)
     role_top = {}
@@ -1536,11 +1614,12 @@ def build_state(grid, items, diagram, flows, widths, heights):
             'gw_src': 'Gateway' in src, 'gw_tgt': 'Gateway' in tgt,
             'first_src': outs_s[0] if outs_s else None,
             'first_tgt': outs_t[0] if outs_t else None,
+            'from_boundary': src in attached,
         })
     return {
         'items': items, 'req': req, 'flow_defs': flow_defs,
         'widths': list(widths), 'heights': list(heights), 'pos': pos,
-        'role_top': role_top,
+        'role_top': role_top, 'attached': attached,
     }
 
 
@@ -1577,6 +1656,9 @@ def try_step(state, eid, axis):
         changed = (ri - 1, ri)
     pos = dict(state['pos'])
     pos[eid] = new_pos
+    for a, host in state.get('attached', {}).items():
+        if host == eid:
+            pos[a] = new_pos           # пограничное едет со своим хозяином
     nxt = dict(state)
     nxt['pos'] = pos
     if axis == 'h':
@@ -1592,8 +1674,10 @@ def try_step(state, eid, axis):
 
 
 def _elem_at(state, ci, ri):
+    """Элемент ячейки (пограничные не считаются — они на границе хозяина)."""
+    att = state.get('attached', {})
     for iid, cell in state['pos'].items():
-        if cell == (ci, ri):
+        if cell == (ci, ri) and iid not in att:
             return iid
     return None
 
@@ -2053,7 +2137,8 @@ def collect_labels(diagram, items, geo):
             continue
         w, h, lines = plate_size(name)
         out.append({'kind': 'element', 'id': it['id'], 'text': name,
-                    'w': w, 'h': h, 'lines': lines})
+                    'w': w, 'h': h, 'lines': lines,
+                    'attached': bool(it.get('attached'))})
     for f in geo['flows']:
         name = (f.get('name') or '').strip()
         if not name:
@@ -2169,6 +2254,18 @@ def candidates(lab, geo):
         bx = geo['boxes'][lab['id']]
         cx = bx[0] + bx[2] / 2.0
         cy = bx[1] + bx[3] / 2.0
+        if lab.get('attached'):
+            # пограничное событие стоит на границе хозяина, ветка идёт
+            # вертикалью вниз из низа события: подпись — сбоку от ветки
+            # (справа от вертикали, затем слева), затем общие стороны
+            return [('branch-r', (cx + OFFSET, bx[1] + bx[3] + OFFSET,
+                                  w, h)),
+                    ('branch-l', (cx - OFFSET - w, bx[1] + bx[3] + OFFSET,
+                                  w, h)),
+                    ('bottom', (cx - w / 2.0, bx[1] + bx[3] + OFFSET, w, h)),
+                    ('top', (cx - w / 2.0, bx[1] - OFFSET - h, w, h)),
+                    ('right', (bx[0] + bx[2] + OFFSET, cy - h / 2.0, w, h)),
+                    ('left', (bx[0] - OFFSET - w, cy - h / 2.0, w, h))]
         return [('bottom', (cx - w / 2.0, bx[1] + bx[3] + OFFSET, w, h)),
                 ('top', (cx - w / 2.0, bx[1] - OFFSET - h, w, h)),
                 ('right', (bx[0] + bx[2] + OFFSET, cy - h / 2.0, w, h)),
@@ -2234,30 +2331,65 @@ def _valid(rect, geo, placed, bounded=True):
     return True, 'ok'
 
 
-def _conflict_growth(rect, geo):
-    """На сколько вырастить столбец/строку ячейки, чтобы ушёл наезд плашки.
+def _conflict_growth(rect, geo, state):
+    """Ячейки, которые надо вырастить, чтобы ушёл наезд плашки.
 
-    Плашка наезжает на содержимое своей ячейки (бокс элемента, артефакт) —
-    рост ячейки сдвигает его: элемент ячейки центрирован в ней, поэтому
-    столбец, выросший на Δ, двигает его вправо на Δ/2 (строка — вниз на Δ/2).
-    Значит нужный рост — удвоенный наезд плашки на блокирующий прямоугольник
-    (плашка левее/выше него; если правее/ниже — ростом не лечится).
-    Возвращает (dw, dh) — добавку к ширине столбца и высоте строки.
+    Плашка наезжает на содержимое (бокс элемента, артефакт) — растить надо
+    ячейку блокирующего прямоугольника b: он центрирован в своей ячейке,
+    поэтому столбец b, выросший на Δ, двигает его вправо на Δ/2 (строка —
+    вниз на Δ/2). Значит нужный рост — удвоенный наезд плашки:
+    dw := 2·(правый край плашки − b.x), если центр плашки левее центра b;
+    dh := 2·(низ плашки − b.y), если выше (плашка правее/ниже — ростом не
+    лечится). Возвращает [(ci, ri, dw, dh, from_w, from_h, to_w, to_h)] —
+    по ячейкам блокирующих прямоугольников.
     """
     rx1 = rect[0] + rect[2]
     ry1 = rect[1] + rect[3]
     rcx = rect[0] + rect[2] / 2.0
     rcy = rect[1] + rect[3] / 2.0
-    dw = 0.0
-    dh = 0.0
+    grows = {}
     for b in list(geo['boxes'].values()) + list(geo['arts']):
         if not _rects_overlap(rect, b):
             continue
-        if rcx < b[0] + b[2] / 2.0:         # плашка левее — столбец двигает
-            dw = max(dw, 2.0 * (rx1 - b[0]))  # блок вправо
-        if rcy < b[1] + b[3] / 2.0:         # плашка выше — строка двигает
-            dh = max(dh, 2.0 * (ry1 - b[1]))  # блок вниз
-    return dw, dh
+        bcx = b[0] + b[2] / 2.0
+        bcy = b[1] + b[3] / 2.0
+        dw = 2.0 * (rx1 - b[0]) if rcx < bcx else 0.0
+        dh = 2.0 * (ry1 - b[1]) if rcy < bcy else 0.0
+        if dw <= EPS and dh <= EPS:
+            continue
+        ci, ri = _cell_of(state, bcx, bcy)
+        acc = grows.setdefault((ci, ri), [0.0, 0.0])
+        acc[0] = max(acc[0], dw)
+        acc[1] = max(acc[1], dh)
+    out = []
+    for (ci, ri), (dw, dh) in grows.items():
+        cw = state['widths'][ci]
+        ch = state['heights'][ri]
+        out.append((ci, ri, dw, dh, cw, ch, cw + dw, ch + dh))
+    return out
+
+
+def _lab_in_geo(lab, geo):
+    """Копия подписи со свежими якорями из геометрии geo.
+
+    Кандидаты подписи линии (`flow`/`message`/`assoc`) считаются от её
+    waypoints: при перепроверке на изменённой геометрии якорь надо брать
+    заново из geo, иначе кандидат считается по старой ломаной.
+    """
+    kind = lab['kind']
+    if kind == 'flow':
+        for f in geo['flows']:
+            if f['id'] == lab['id']:
+                return dict(lab, waypoints=f['waypoints'])
+    elif kind == 'message':
+        for f in geo['msg_flows']:
+            if f['id'] == lab['id']:
+                return dict(lab, waypoints=f['waypoints'])
+    elif kind == 'assoc':
+        for a in geo['assoc']:
+            if a['id'] == lab['id']:
+                return dict(lab, p0=a['p0'], p1=a['p1'])
+    return lab
 
 
 def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
@@ -2267,17 +2399,18 @@ def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
     растёт до размера плашки (то же правило, что для валидного кандидата:
     `width[c] := max(width[c], w)`, `height[r] := max(height[r], h)`), сетка
     пересчитывается заново; кандидат берётся тем же именем в новой геометрии
-    (`candidates`) и проверяется заново. Валиден — рост принимается (проход
-    начинается сначала, геометрия согласована); невалиден — None.
+    (`candidates`) и проверяется заново (со свежими якорями — `_lab_in_geo`).
+    Валиден — рост принимается (проход начинается сначала, геометрия
+    согласована); невалиден — None.
 
-    Ячейка уже не меньше плашки, но плашка наезжает на содержимое своей
-    ячейки — ячейка растёт под конфликт (`_conflict_growth`: удвоенный наезд,
-    элемент ячейки центрирован), дальше так же: геометрия заново, кандидат
-    проверяется заново.
+    Ячейка уже не меньше плашки, но плашка наезжает на содержимое — растут
+    ячейки блокирующих прямоугольников (`_conflict_growth`: удвоенный наезд;
+    бокс может стоять и в чужой ячейке — тогда растёт его ячейка), дальше
+    так же: геометрия заново, кандидат проверяется заново.
 
     Так подпись у края сетки (плашка шире крайней колонки: выходит за край
     или наезжает на соседнюю колонку) и подпись первой ветки шлюза (зазор до
-    цели меньше плашки) растят свою ячейку, а не остаются без места; кандидат,
+    цели меньше плашки) раздвигают сетку, а не остаются без места; кандидат,
     который пересекает линию и ростом не лечится, отбрасывается как раньше.
     """
     cx = rect[0] + rect[2] / 2.0
@@ -2289,30 +2422,46 @@ def _grow_to_fit(lab, name, rect, state, diagram, grid, items, geo):
     ch = state['heights'][ri]
     add_w = max(0.0, lab['w'] - cw)     # ячейка меньше плашки — растём до неё
     add_h = max(0.0, lab['h'] - ch)
-    if add_w <= EPS and add_h <= EPS:
-        add_w, add_h = _conflict_growth(rect, geo)   # ячейка мала под конфликт
-        if add_w <= EPS and add_h <= EPS:
+    options = []
+    if add_w > EPS or add_h > EPS:
+        options.append({(ci, ri): (cw + add_w, ch + add_h)})
+        if add_w > EPS and add_h > EPS:  # оба направления — пробуем по одному
+            options.append({(ci, ri): (cw + add_w, ch)})
+            options.append({(ci, ri): (cw, ch + add_h)})
+    else:                               # растут ячейки блокирующих объектов
+        conflict = _conflict_growth(rect, geo, state)
+        if not conflict:
             return None
-    options = [(add_w, add_h)]
-    if add_w > EPS and add_h > EPS:     # оба направления — пробуем по одному
-        options += [(add_w, 0.0), (0.0, add_h)]
-    for dw, dh in options:
+        together = {}
+        for cci, cri, _dw, _dh, _fw, _fh, tw, th in conflict:
+            together[(cci, cri)] = (tw, th)
+        options.append(together)
+        if len(conflict) > 1:           # и по одной — если вместе не вышло
+            for cci, cri, _dw, _dh, _fw, _fh, tw, th in conflict:
+                options.append({(cci, cri): (tw, th)})
+    for cells in options:
         grown = dict(state)
         wl = list(state['widths'])
         hl = list(state['heights'])
-        wl[ci] = cw + dw
-        hl[ri] = ch + dh
+        for (cci, cri), (nw, nh) in cells.items():
+            wl[cci] = max(wl[cci], nw)
+            hl[cri] = max(hl[cri], nh)
         grown['widths'] = wl
         grown['heights'] = hl
         geo2 = geometry(grown, diagram, grid, items)
-        for name2, rect2 in candidates(lab, geo2):
+        lab2 = _lab_in_geo(lab, geo2)
+        for name2, rect2 in candidates(lab2, geo2):
             if name2 != name:
                 continue
             if _valid(rect2, geo2, {})[0]:
+                cci, cri = next(iter(cells))
                 return {'id': lab['id'], 'kind': lab['kind'],
                         'text': lab['text'], 'place': name,
-                        'cell': (ci, ri), 'from': (cw, ch),
-                        'to': (wl[ci], hl[ri])}
+                        'cell': (cci, cri),
+                        'from': (state['widths'][cci],
+                                 state['heights'][cri]),
+                        'to': cells[(cci, cri)],
+                        'cells': cells}
             break
     return None
 
@@ -2365,7 +2514,9 @@ def place_labels(state, diagram, grid, items):
                         grow = {'id': lab['id'], 'kind': lab['kind'],
                                 'text': lab['text'], 'place': name,
                                 'cell': (ci, ri), 'from': (cw, ch),
-                                'to': (max(cw, lab['w']), max(ch, lab['h']))}
+                                'to': (max(cw, lab['w']), max(ch, lab['h'])),
+                                'cells': {(ci, ri): (max(cw, lab['w']),
+                                                     max(ch, lab['h']))}}
                         break              # ячейка мала — растёт, проход заново
                     chosen = (name, rect, (ci, ri))
                     break
@@ -2387,12 +2538,12 @@ def place_labels(state, diagram, grid, items):
         passes.append({'placed': records, 'grow': grow})
         if grow is None:
             return state, records, {'passes': passes, 'grows': grows}
-        ci, ri = grow['cell']              # освободить место: столбец и строка
-        state = dict(state)
+        state = dict(state)                # освободить место: растут ячейки
         wl = list(state['widths'])
         hl = list(state['heights'])
-        wl[ci] = grow['to'][0]
-        hl[ri] = grow['to'][1]
+        for (ci, ri), (nw, nh) in grow['cells'].items():
+            wl[ci] = max(wl[ci], nw)
+            hl[ri] = max(hl[ri], nh)
         state['widths'] = wl
         state['heights'] = hl
         grows += 1
@@ -2413,10 +2564,12 @@ def flow_type_geo(fd, boxes):
     иначе).
     """
     t = fd['type']
+    if fd.get('from_boundary'):
+        return t                   # ветка пограничного события — своя форма
     bs, bt = boxes[fd['src']], boxes[fd['tgt']]
     cy_s = bs[1] + bs[3] / 2.0
     cy_t = bt[1] + bt[3] / 2.0
-    if t in ('bl', 'tl', 'rb', 'rt') and abs(cy_s - cy_t) < EPS:
+    if t in ('bl', 'tl', 'rb', 'rt', 'br') and abs(cy_s - cy_t) < EPS:
         return 'rl' if (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) else 'tt'
     return t
 
@@ -2434,7 +2587,7 @@ def waypoints_geo(fd, t, boxes):
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
     last = handle(tgt, t[1])
-    if t in ('bl', 'tl'):
+    if t in ('bl', 'tl', 'br'):
         wps = [first, (first[0], last[1]), last]
     elif t in ('rb', 'rt'):
         wps = [first, (last[0], first[1]), last]
@@ -2521,7 +2674,7 @@ def art_rects(arts, boxes):
     return out
 
 
-def valid_geo(fds, boxes, flows, arts=(), space=SPACE):
+def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
     """Геометрия корректна (как шаг 5, плюс минимальные расстояния).
 
     * отрезки ломаных только осевые и не короче EPS_SEG;
@@ -2531,7 +2684,14 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE):
     * габариты артефактов (форма + подпись) — тоже объекты: отрезок не
       пересекает и не подходит ближе space, чужой бокс — тоже.
     arts — [(host_id, (x, y, w, h)), ...]; возвращает None или причину.
+
+    attached — {пограничное событие: хозяин}: событие стоит НА границе
+    хозяина — пересечение с его боксом допустимо, отрезки его ветки не
+    проверяются на клиренс к боксу хозяина; клиренс до самого пограничного
+    тоже не проверяется (линии хозяина проходят у его границы; пересечение
+    по-прежнему запрещено); сам он не «чужой бокс» для артефактов.
     """
+    att = attached or {}
     own = {fd['id']: (fd['src'], fd['tgt']) for fd in fds}
     for fl in flows:
         wps = fl['waypoints']
@@ -2545,15 +2705,20 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE):
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             if _rects_overlap(boxes[ids[i]], boxes[ids[j]]):
+                if att.get(ids[i]) == ids[j] or att.get(ids[j]) == ids[i]:
+                    continue             # пограничное на границе хозяина
                 return 'boxes %s %s' % (ids[i], ids[j])
     for fl in flows:
         src, tgt = own.get(fl['id'], (None, None))
+        host_s = att.get(src) if src else None
+        host_t = att.get(tgt) if tgt else None
         wps = fl['waypoints']
         for p, q in zip(wps, wps[1:]):
             for bid, box in boxes.items():
                 if _seg_hits_rect(p, q, box):
                     return 'segment %s x %s' % (fl['id'], bid)
-                if bid != src and bid != tgt \
+                if bid != src and bid != tgt and bid != host_s \
+                        and bid != host_t and bid not in att \
                         and rect_seg_dist(box, p, q) < space - EPS:
                     return 'clearance %s x %s' % (fl['id'], bid)
             for host, rect in arts:
@@ -2561,6 +2726,8 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE):
                         or rect_seg_dist(rect, p, q) < space - EPS:
                     return 'artifact %s x %s' % (fl['id'], host)
     for bid, box in boxes.items():
+        if bid in att:
+            continue                  # пограничное — на хозяине, не чужой
         for host, rect in arts:
             if host == bid:
                 continue
@@ -2644,7 +2811,7 @@ def _shift_boxes(boxes, ids, axis, delta):
 
 
 def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
-               labels_ok=None):
+               labels_ok=None, attached=None):
     """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
 
     valid — геометрия корректна (valid_geo) И подписи размещаются
@@ -2654,7 +2821,7 @@ def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
     """
     def ok(nb):
         why = valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                        space)
+                        space, attached)
         if why is not None:
             return why
         if labels_ok is not None and not labels_ok(nb):
@@ -2708,7 +2875,7 @@ def _lane_limit(boxes, ids, arts, roles, lane_gap):
 
 def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
             max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0,
-            labels_ok=None):
+            labels_ok=None, attached=None):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -2748,7 +2915,7 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
                 if lim <= EPS:
                     continue
                 d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space,
-                                    labels_ok)
+                                    labels_ok, attached)
                 if d <= EPS:
                     continue
                 boxes = _shift_boxes(boxes, ids, 0, -d)
@@ -2769,7 +2936,7 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
                 if lim <= EPS:
                     continue
                 d, why = _max_valid(fds, boxes, ids, 1, lim, arts, space,
-                                    labels_ok)
+                                    labels_ok, attached)
                 if d <= EPS:
                     continue
                 boxes = _shift_boxes(boxes, ids, 1, -d)
@@ -3120,7 +3287,9 @@ def layout_structure(diagram, sp_id=None):
         fds, boxes0, cols, rows, md_x, md_y, arts,
         roles=roles_of, lane_gap=LANE_GAP,
         labels_ok=lambda nb: _labels_placeable(diagram, items, fds, nb,
-                                               places0, boxes0))
+                                               places0, boxes0),
+        attached={it['id']: it['attached'] for it in items
+                  if it.get('attached')})
     boxes_f = align_gaps(boxes_f, cols, rows, md_x, md_y)   # примерзшие зазоры
     # подписи шага 8 — с раздвижением: подпись не помещается — полоса
     # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
