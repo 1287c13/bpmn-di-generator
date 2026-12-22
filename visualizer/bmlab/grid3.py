@@ -273,16 +273,22 @@ def required_cell(item):
     (горизонтальный — в полосу над/под элементом, вертикальный — в боковую),
     и его длина должна влезть в свободный отрезок кольца вне конфликтных зон
     (отступ max(L, G) от углов) — поэтому ячейка растёт и под длину артефакта.
+    Артефакты одной полосы лежат рядком через тот же gap (`artifact_rects`) —
+    полоса растёт под сумму их длин и зазоров; для одного артефакта это
+    прежнее правило `длина + 2·ring + 2·gap`. То же в прототипе (required_cell).
     """
     ring = item.get('ring', ARTIFACT_RING)
-    inset = max(LINE_BAND, ARTIFACT_GAP)
+    gap = max(LINE_BAND, ARTIFACT_GAP)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
-    for art in item.get('artifacts', ()):
-        if art['horizontal']:
-            w = max(w, art['w'] + 2 * ring + 2 * inset)
-        else:
-            h = max(h, art['h'] + 2 * ring + 2 * inset)
+    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
+    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
+    if horiz:
+        w = max(w, sum(a['w'] for a in horiz) + gap * (len(horiz) + 1)
+                + 2 * ring)
+    if vert:
+        h = max(h, sum(a['h'] for a in vert) + gap * (len(vert) + 1)
+                + 2 * ring)
     return w, h
 
 

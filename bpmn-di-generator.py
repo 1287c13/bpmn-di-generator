@@ -131,6 +131,13 @@ FLOW_NODE_TAGS = {
     'intermediateThrowEvent', 'boundaryEvent', 'implicitThrowEvent',
 }
 
+# артефакты схемы — то, что ставится в кольцо ячейки и привязывается к
+# элементу ассоциацией или привязкой данными: сноска (textAnnotation —
+# рамка по тексту), объект данных (dataObjectReference) и хранилище данных
+# (dataStoreReference — значок из исходного DI, подпись по имени)
+ARTIFACT_TAGS = {'textAnnotation', 'dataObjectReference',
+                 'dataStoreReference'}
+
 
 def _local(tag):
     return tag.split('}')[-1]
@@ -161,6 +168,7 @@ class Diagram:
         self.di_edges = {}
         self.participants = {}
         self._parse_process(root)
+        self._parse_collaboration(root)
         self._parse_message_flows(root)
         self._parse_participants(root)
         self._parse_di(root)
@@ -206,23 +214,8 @@ class Diagram:
                         'source': child.get('sourceRef'),
                         'target': child.get('targetRef'),
                     }
-                elif tag == 'association':
-                    aid = child.get('id')
-                    self.associations[aid] = {
-                        'id': aid,
-                        'name': child.get('name') or '',
-                        'source': child.get('sourceRef'),
-                        'target': child.get('targetRef'),
-                    }
-                elif tag in ('textAnnotation', 'dataObjectReference'):
-                    aid = child.get('id')
-                    text_el = child.find('bpmn:text', NS)
-                    self.artifacts[aid] = {
-                        'id': aid, 'tag': tag,
-                        'name': child.get('name') or '',
-                        'text': (text_el.text or '')
-                        if text_el is not None else '',
-                    }
+                elif tag == 'association' or tag in ARTIFACT_TAGS:
+                    self._parse_artifact(child)
                 elif tag == 'laneSet':
                     for lane in child.findall('bpmn:lane', NS):
                         refs = [r.text.strip()
@@ -236,6 +229,49 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
+
+    def _parse_artifact(self, child):
+        """Артефакт (`ARTIFACT_TAGS`) или ассоциация → запись в модель.
+
+        Артефакт: сноска (`textAnnotation` — текст в `<bpmn:text>`), объект
+        данных (`dataObjectReference`) или хранилище данных
+        (`dataStoreReference`) — имя в `name`; форма объекта и хранилища
+        берётся из исходного DI (`artifact_size`). Ассоциация — привязка
+        «элемент ↔ артефакт» (вместе с привязками данными,
+        `_parse_data_associations`).
+        """
+        tag = _local(child.tag)
+        aid = child.get('id')
+        if tag == 'association':
+            self.associations[aid] = {
+                'id': aid,
+                'name': child.get('name') or '',
+                'source': child.get('sourceRef'),
+                'target': child.get('targetRef'),
+            }
+            return
+        text_el = child.find('bpmn:text', NS)
+        self.artifacts[aid] = {
+            'id': aid, 'tag': tag,
+            'name': child.get('name') or '',
+            'text': (text_el.text or '') if text_el is not None else '',
+        }
+
+    def _parse_collaboration(self, root):
+        """Артефакты и ассоциации из <bpmn:collaboration>.
+
+        В схеме с пулами часть артефактов лежит не в <bpmn:process>, а в
+        <bpmn:collaboration> — это та же доска схемы: сноска и ассоциация
+        «элемент процесса ↔ сноска» описаны там. Разбор тот же, что в
+        процессе; к какой структуре относится артефакт, решает привязка
+        (`element_artifacts`) — артефакт чужого процесса (его хозяина в
+        раскладываемой структуре нет) в раскладку не попадёт.
+        """
+        for coll in root.findall('bpmn:collaboration', NS):
+            for child in coll:
+                tag = _local(child.tag)
+                if tag == 'association' or tag in ARTIFACT_TAGS:
+                    self._parse_artifact(child)
 
     def _parse_data_associations(self, node, owner_id):
         """Привязки артефактов данными: dataInput/dataOutputAssociation.
@@ -660,7 +696,8 @@ def artifact_size(diagram, aid):
       перенос по ширине LABEL_MAX_W = 90 = 13 символов) — так переносы
       совпадают с рендером и текст помещается в рамку; подписи-метки нет —
       текст внутри;
-    * объект данных (dataObjectReference): фигура — из DI (значок),
+    * объект данных (dataObjectReference) и хранилище данных
+      (dataStoreReference): фигура — из DI (значок),
       подпись — имя по тексту (plate_size), по центру под фигурой с
       зазором ARTIFACT_LABEL_GAP.
     Возвращает {'w', 'h', 'shape': {dx, dy, w, h}, 'label': {dx, dy, w, h}|None}.
@@ -753,18 +790,24 @@ def required_cell(item):
     артефактов + 2·ARTIFACT_GAP): артефакт центрируется в полосе кольца
     и отстоит от резерва элемента и от края ячейки не меньше чем на G.
     Артефакт лежит вдоль длинной стороны, его длина должна влезть в
-    свободный отрезок кольца вне конфликтных зон (отступ max(L, G) от
-    углов) — поэтому ячейка растёт и под длину артефакта.
+    свободный отрезок кольца вне конфликтных зон (отступ gap = max(L, G)
+    от углов) — поэтому ячейка растёт и под длину артефакта.
+    Артефакты одной полосы лежат рядком через тот же gap (`artifact_rects`),
+    поэтому полоса растёт под сумму их длин и зазоров между ними; для
+    одного артефакта это прежнее правило: длина + 2·ring + 2·gap.
     """
     ring = item.get('ring', ARTIFACT_RING)
-    inset = max(LINE_BAND, ARTIFACT_GAP)
+    gap = max(LINE_BAND, ARTIFACT_GAP)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
-    for art in item.get('artifacts', ()):
-        if art['horizontal']:
-            w = max(w, art['w'] + 2 * ring + 2 * inset)
-        else:
-            h = max(h, art['h'] + 2 * ring + 2 * inset)
+    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
+    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
+    if horiz:                    # рядок горизонтальных — нижняя полоса
+        w = max(w, sum(a['w'] for a in horiz) + gap * (len(horiz) + 1)
+                + 2 * ring)
+    if vert:                     # рядок вертикальных — правая полоса
+        h = max(h, sum(a['h'] for a in vert) + gap * (len(vert) + 1)
+                + 2 * ring)
     return w, h
 
 

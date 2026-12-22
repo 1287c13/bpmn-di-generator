@@ -16,6 +16,11 @@ FLOW_NODE_TAGS = {
     'intermediateThrowEvent', 'boundaryEvent',
 }
 
+# артефакты схемы (то же в прототипе, bpmn-di-generator.py: ARTIFACT_TAGS):
+# сноска, объект данных, хранилище данных
+ARTIFACT_TAGS = {'textAnnotation', 'dataObjectReference',
+                 'dataStoreReference'}
+
 
 def _local(tag):
     return tag.split('}')[-1]
@@ -44,6 +49,7 @@ class Diagram:
         self.di_edges = {}
         self.participants = {}
         self._parse_process(root)
+        self._parse_collaboration(root)
         self._parse_message_flows(root)
         self._parse_participants(root)
         self._parse_di(root)
@@ -78,23 +84,8 @@ class Diagram:
                         'source': child.get('sourceRef'),
                         'target': child.get('targetRef'),
                     }
-                elif tag == 'association':
-                    aid = child.get('id')
-                    self.associations[aid] = {
-                        'id': aid,
-                        'name': child.get('name') or '',
-                        'source': child.get('sourceRef'),
-                        'target': child.get('targetRef'),
-                    }
-                elif tag in ('textAnnotation', 'dataObjectReference'):
-                    aid = child.get('id')
-                    text_el = child.find('bpmn:text', NS)
-                    self.artifacts[aid] = {
-                        'id': aid, 'tag': tag,
-                        'name': child.get('name') or '',
-                        'text': (text_el.text or '')
-                        if text_el is not None else '',
-                    }
+                elif tag == 'association' or tag in ARTIFACT_TAGS:
+                    self._parse_artifact(child)
                 elif tag == 'laneSet':
                     for lane in child.findall('bpmn:lane', NS):
                         refs = [r.text.strip()
@@ -108,6 +99,43 @@ class Diagram:
 
         walk(process, None)
         self.lane_ids = {lane['id'] for lane in self.lanes}
+
+    def _parse_artifact(self, child):
+        """Артефакт (`ARTIFACT_TAGS`) или ассоциация → запись в модель.
+
+        То же правило, что в прототипе (`Diagram._parse_artifact`): сноска
+        (текст в `<bpmn:text>`), объект данных, хранилище данных (имя в
+        `name`) и ассоциация «элемент ↔ артефакт».
+        """
+        tag = _local(child.tag)
+        aid = child.get('id')
+        if tag == 'association':
+            self.associations[aid] = {
+                'id': aid,
+                'name': child.get('name') or '',
+                'source': child.get('sourceRef'),
+                'target': child.get('targetRef'),
+            }
+            return
+        text_el = child.find('bpmn:text', NS)
+        self.artifacts[aid] = {
+            'id': aid, 'tag': tag,
+            'name': child.get('name') or '',
+            'text': (text_el.text or '') if text_el is not None else '',
+        }
+
+    def _parse_collaboration(self, root):
+        """Артефакты и ассоциации из <bpmn:collaboration>.
+
+        В схеме с пулами часть артефактов лежит не в <bpmn:process>, а в
+        <bpmn:collaboration> (общая доска схемы) — разбор тот же, что в
+        процессе (`Diagram._parse_collaboration` в прототипе).
+        """
+        for coll in root.findall('bpmn:collaboration', NS):
+            for child in coll:
+                tag = _local(child.tag)
+                if tag == 'association' or tag in ARTIFACT_TAGS:
+                    self._parse_artifact(child)
 
     def _parse_data_associations(self, node, owner_id):
         """Привязки артефактов данными: dataInput/dataOutputAssociation.
