@@ -108,6 +108,10 @@ POOL_PAD = 20.0         # отступ содержимого от линий п
 LANE_GAP = 2 * POOL_PAD  # мин. зазор между содержимым соседних дорожек
 POOL_GAP = 40.0         # зазор между пулами процессов по вертикали
                         # (пулы идут друг под другом в порядке разметки)
+BLACKBOX_H = 60.0       # высота «чёрного ящика» — участника без процесса:
+                        # пустая рамка фиксированной высоты (ширина — по
+                        # самому большому пулу схемы; высота пула не
+                        # наследуется — она зависит от его содержимого)
 
 # ============================================================================
 # Модель схемы: разбор BPMN XML — структура процесса и исходный DI-слой
@@ -1964,7 +1968,7 @@ def _nudge_verticals(wps, others, eps=EPS):
     return [(x0, ys0), (x0, Y), (x1, Y), (x1, yt)]
 
 
-def message_route(src_id, tgt_id, boxes, avoid=()):
+def message_route(src_id, tgt_id, boxes, avoid=(), drop=()):
     """Трасса message flow (и ассоциации «элемент ↔ элемент»): порты + коридор.
 
     boxes — {id: (x, y, w, h)} габариты элементов раскладки.
@@ -1972,11 +1976,27 @@ def message_route(src_id, tgt_id, boxes, avoid=()):
     линии накладывается на коридор уже проложенной, уровень коридора
     сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для цели ниже
     и для цели на уровне, вверх для цели выше) — пока наложения нет.
+    drop — id «чёрных ящиков» (участники без процесса): у такого конца нет
+    створа — линия не подводится к порту рамки, а падает на неё там, где
+    вышла из пула родителя: вертикаль в створе элемента (без коридора).
 
     Цель на уровне (centers по вертикали равны): створы — исходящий нижний у
     источника и входящий нижний у цели (см. route_ports), коридор — полоса
     под обоими створами (max(низ источника, низ цели) + BAND).
     """
+    if (src_id in drop) != (tgt_id in drop):     # элемент ↔ чёрный ящик
+        box_id = src_id if src_id in drop else tgt_id
+        elem_id = tgt_id if box_id == src_id else src_id
+        sx, sy, sw, sh = boxes[src_id]
+        tx, ty, tw, th = boxes[tgt_id]
+        ex, ey, ew, eh = boxes[elem_id]
+        bx, by, bw, bh = boxes[box_id]
+        down = (ty + th / 2.0) - (sy + sh / 2.0) > EPS   # цель ниже
+        x = stub_l(boxes[elem_id]) if down else stub_r(boxes[elem_id])
+        box_below = (by + bh / 2.0) > (ey + eh / 2.0)
+        p_elem = (x, ey + eh) if box_below else (x, ey)  # край элемента к ящику
+        p_box = (x, by) if box_below else (x, by + bh)   # край ящика к элементу
+        return [p_elem, p_box] if src_id == elem_id else [p_box, p_elem]
     xs, ys0, xt, yt, mode = route_ports(src_id, tgt_id, boxes)
     skip = (src_id, tgt_id)
     if abs(xs - xt) < EPS:
@@ -3457,9 +3477,10 @@ def scheme_blocks(diagram):
     collaboration по порядку XML; процессы без участника — следом, в
     порядке XML. Зазор между блоками — константа POOL_GAP.
 
-    «Чёрный ящик» — участник без processRef: пустая рамка размером с самый
-    большой пул схемы (по площади), выровненная по нему (та же левая
-    граница и та же ширина).
+    «Чёрный ящик» — участник без processRef: пустая рамка **фиксированной
+    высоты** (`BLACKBOX_H`) и ширины самого большого пула схемы (по
+    площади), выровненная по нему (та же левая граница и та же ширина);
+    высота чужого пула не наследуется — она зависит от его содержимого.
 
     Возвращает блоки:
       {'kind': 'process', 'process': pid, 'pool': participant_id | None,
@@ -3509,8 +3530,8 @@ def scheme_blocks(diagram):
     if not pools:                          # пулов нет — по габариту блока
         pools = [b['frame_local'] for b in order if b['kind'] == 'process']
     big = max(pools, key=lambda r: r['w'] * r['h']) if pools else None
-    box_w = big['w'] if big else 0.0
-    box_h = big['h'] if big else 0.0
+    box_w = big['w'] if big else 0.0      # ширина — по самому большому пулу
+    box_h = BLACKBOX_H                    # высота — фиксированная
     cursor = 0.0
     for b in order:
         if b['kind'] == 'process':
@@ -3541,8 +3562,10 @@ def route_cross_message_flows(diagram, blocks):
     элементами разных процессов и потоки на участника (пул) прокладываются
     здесь — по тем же правилам шага 6, в общей системе координат: боксы —
     элементы всех процессов, участник — его рамка (пул — конец линии, не
-    препятствие). Порядок — XML; уже проложенные линии (в том числе внутри
-    процессов) разводятся теми же правилами (avoid).
+    препятствие). Чёрный ящик (участник без процесса) — конец без створа:
+    линия падает на него вертикалью в створе элемента (message_route, drop).
+    Порядок — XML; уже проложенные линии (в том числе внутри процессов)
+    разводятся теми же правилами (avoid).
 
     Возвращает [{'id', 'waypoints', 'name', 'source', 'target'}] в порядке
     XML — только новые (не проложенные внутри процессов) потоки.
@@ -3569,6 +3592,7 @@ def route_cross_message_flows(diagram, blocks):
             r = b['rect']
             pools[b['participant']] = (r['x'], r['y'], r['w'], r['h'])
     out = []
+    black = {b['participant'] for b in blocks if b['kind'] == 'box'}
     for fid, mf in diagram.message_flows.items():
         if fid in done:
             continue
@@ -3580,7 +3604,7 @@ def route_cross_message_flows(diagram, blocks):
             view[tgt] = pools[tgt]
         if src not in view or tgt not in view:
             continue
-        wps = message_route(src, tgt, view, avoid=routed)
+        wps = message_route(src, tgt, view, avoid=routed, drop=black)
         routed.append(wps)
         out.append({'id': fid, 'waypoints': wps,
                     'name': mf.get('name', ''),

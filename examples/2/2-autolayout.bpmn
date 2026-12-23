@@ -480,7 +480,7 @@
         <bpmndi:BPMNLabel />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="Participant_Bank_di" bpmnElement="Participant_Bank" isHorizontal="true">
-        <dc:Bounds x="0" y="1567.9" width="2831.74" height="1234.5" />
+        <dc:Bounds x="0" y="1567.9" width="2831.74" height="60" />
         <bpmndi:BPMNLabel />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="TextAnnotation_1_di" bpmnElement="TextAnnotation_1">
@@ -490,7 +490,7 @@
       <bpmndi:BPMNEdge id="Association_1_di" bpmnElement="Association_1">
         <di:waypoint x="542.62" y="271.2" /><di:waypoint x="559.67" y="299.2" /></bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_45_di" bpmnElement="Flow_45">
-        <di:waypoint x="2644.74" y="615.2" /><di:waypoint x="2644.74" y="1551.9" /><di:waypoint x="16" y="1551.9" /><di:waypoint x="16" y="1567.9" /></bpmndi:BPMNEdge>
+        <di:waypoint x="2644.74" y="615.2" /><di:waypoint x="2644.74" y="1567.9" /></bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_56_di" bpmnElement="Flow_56">
         <di:waypoint x="639" y="1315.9" /><di:waypoint x="639" y="1299.9" /><di:waypoint x="1035.24" y="1299.9" /><di:waypoint x="1035.24" y="361.2" /></bpmndi:BPMNEdge>
       <bpmndi:BPMNShape id="Lane_1_di" bpmnElement="Lane_1" isHorizontal="true">
