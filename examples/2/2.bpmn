@@ -360,6 +360,7 @@
     <bpmn:dataStoreReference id="DataStoreReference_1" name="АИС Убытки" />
     <bpmn:group id="Group_1" categoryValueRef="CategoryValue_1" />
     <bpmn:association id="Association_2" associationDirection="One" sourceRef="Activity_16" targetRef="Metodika" />
+    <bpmn:association id="Association_3" name="влияние на методику" sourceRef="Metodika" targetRef="Activity_13" />
     <bpmn:sequenceFlow id="Flow_1" sourceRef="StartEvent_1" targetRef="Activity_1" />
     <bpmn:sequenceFlow id="Flow_2" sourceRef="Activity_3" targetRef="EndEvent_1" />
     <bpmn:sequenceFlow id="Flow_3" sourceRef="BoundaryEvent_1" targetRef="Activity_3" />
@@ -848,6 +849,10 @@
         <di:waypoint x="437" y="824.00927734375" />
         <di:waypoint x="219" y="824.00927734375" />
         <di:waypoint x="219" y="806.00927734375" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Association_3_di" bpmnElement="Association_3">
+        <di:waypoint x="219" y="806" />
+        <di:waypoint x="437" y="806" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_1_di" bpmnElement="Flow_1">
         <di:waypoint x="99" y="36" />
