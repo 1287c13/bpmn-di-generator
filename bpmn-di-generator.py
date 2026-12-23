@@ -954,8 +954,13 @@ class Ring:
 
     @staticmethod
     def need_artifact(art):
-        """Кольцо под артефакт: его толщина и зазор G с двух сторон."""
-        return art['thickness'] + 2 * ARTIFACT_GAP
+        """Кольцо под артефакт: его высота (размер поперёк нижней полосы)
+        и зазор G с двух сторон.
+
+        Все артефакты элемента лежат рядком в нижней полосе кольца, поэтому
+        толщина кольца — по самому высокому из них.
+        """
+        return art['h'] + 2 * ARTIFACT_GAP
 
     @staticmethod
     def need_frame(pad):
@@ -1067,19 +1072,16 @@ def required_cell(item):
     Кольцо резерва R — по требованиям объектов кольца (Ring.thickness):
     артефакт центрируется в полосе кольца и отстоит от резерва элемента и
     от края ячейки не меньше чем на G; рамка группы — отступ GROUP_PAD от
-    элемента плюс G. Артефакт лежит вдоль длинной стороны, его длина должна
-    влезть в свободный отрезок полосы кольца вне конфликтных зон (отступ
-    gap = max(L, G) от углов) — поэтому ячейка растёт и под длину артефакта
-    (Ring.span_need); объекты одной полосы лежат рядком через тот же gap
-    (`Ring.row`), поэтому полоса растёт под сумму их длин и зазоров.
+    элемента плюс G. Все артефакты элемента лежат **рядком в нижней полосе**
+    кольца (`Ring.row`, вне конфликтных зон — отступ gap = max(L, G) от
+    углов), поэтому ячейка растёт под длину рядка (`Ring.span_need`) —
+    по горизонтали; толщина кольца — по самому высокому артефакту.
     """
     ring = item.get('ring', ARTIFACT_RING)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
-    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
-    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    w = max(w, Ring.span_need('b', horiz, ring))   # рядок в нижней полосе
-    h = max(h, Ring.span_need('r', vert, ring))    # рядок в правой полосе
+    arts = list(item.get('artifacts', ()))
+    w = max(w, Ring.span_need('b', arts, ring))    # рядок в нижней полосе
     return w, h
 
 
@@ -1192,16 +1194,14 @@ def element_center(widths, heights, col_idx, row_idx):
 def artifact_rects(item, x0, y0, cell_w, cell_h):
     """Где лежат артефакты элемента в кольце его ячейки (координаты сетки).
 
-    Кольцо ячейки (шаг 2–3, Ring): горизонтальные артефакты — рядком в
-    нижней полосе кольца ('b'), вертикальные — в правой ('r'); полоса
-    центрируется по свободному отрезку (вне конфликтных зон: отступ
-    gap = max(L, G) от углов ячейки) — Ring.row. Возвращает [{'art', 'x',
-    'y'}] — левый верхний угол габарита артефакта в координатах сетки.
+    Кольцо (шаг 2–3, Ring): **все** артефакты элемента — рядком в нижней
+    полосе кольца ('b'); полоса центрируется по свободному отрезку (вне
+    конфликтных зон: отступ gap = max(L, G) от углов кольца) — Ring.row.
+    Возвращает [{'art', 'x', 'y'}] — левый верхний угол габарита артефакта
+    в координатах сетки.
     """
     ring = Ring(x0, y0, cell_w, cell_h, item.get('ring', ARTIFACT_RING))
-    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
-    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    return ring.row('b', horiz) + ring.row('r', vert)
+    return ring.row('b', list(item.get('artifacts', ())))
 
 
 # ============================================================================
@@ -1366,22 +1366,36 @@ def _art_blocked(rect, segs, space=SPACE):
     return False
 
 
+def _art_rects_hit(rect, rects):
+    """Габарит наезжает хоть на один из уже поставленных прямоугольников."""
+    for r in rects:
+        if _rects_overlap(rect, r):
+            return True
+    return False
+
+
 def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
     """A14: развод артефактов с линиями — линия пересекла, артефакт в сторону.
 
-    Артефакт лежит в полосе кольца своей ячейки (`artifact_rects`).
+    Артефакт лежит в нижней полосе кольца **своего элемента**: кольцо
+    артефактов — это собственная (минимальная) ячейка элемента
+    (`required_cell`), центрированная на нём (`Ring`); фактическая ячейка
+    сетки может быть больше (общие столбец и строка) — лишнее поле остаётся
+    пустым, артефакты к нему не привязаны.
     `slots` — {id элемента: (ci, ri)}: слоты после сжатия (шаг 5), если
     геометрия уже не совпадает с сеткой шага 3; по умолчанию — grid.slot.
     После расчёта линий для каждого артефакта:
-      1) если ни один сегмент линии не пересекает его габарит — остаётся;
-      2) иначе сдвигается вдоль своей полосы (горизонтальный — по x,
-         вертикальный — по y) на минимальный сдвиг, освобождающий от всех
-         линий; сдвиг не выходит за свободный отрезок полосы (вне
-         конфликтных зон: `[R+gap, W−R−gap]` / `[R+gap, H−R−gap]`,
-         `gap = max(L, G)`);
-      3) если в своей полосе места нет — переносится в следующую полосу
-         кольца по периметру (по часовой: правая → нижняя → левая → верхняя)
-         и центрируется в её свободном отрезке;
+      1) если ни один сегмент линии не пересекает его габарит (и не подходит
+         ближе `SPACE`) и он не наезжает на уже поставленный артефакт этого
+         элемента — остаётся;
+      2) иначе сдвигается вдоль своей полосы (по x) на минимальный сдвиг,
+         освобождающий от всех линий и соседей (при равной близости —
+         левее); сдвиг не выходит за свободный отрезок полосы (вне
+         конфликтных зон: `[R+gap, W−R−gap]`, `gap = max(L, G)`);
+      3) если в полосе места нет — переносится в другую полосу кольца:
+         левее ('l'), затем выше ('t'), затем правее ('r') — только если
+         полоса вмещает артефакт по толщине (`ring ≥ размер поперёк + 2·G`)
+         и свободна;
       4) если свободного места нет нигде — остаётся на месте.
 
     `flows` — {flow_id: {'waypoints': [...]}} (маршруты sequence flow).
@@ -1395,58 +1409,63 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
         segs.extend(zip(wps, wps[1:]))
     out = {}
     for it in items:
+        arts = list(it.get('artifacts', ()))
+        if not arts:
+            continue
         if slots is not None:
             ci, ri = slots[it['id']]
         else:
             ci, ri = grid.slot(it['step'], it['branch'], it['role'])
-        x0, y0 = xs[ci], ys[ri]
-        W, H = xs[ci + 1] - x0, ys[ri + 1] - y0
-        places = artifact_rects(it, x0, y0, W, H)
-        if not places:
-            continue
-        ring = Ring(x0, y0, W, H, it.get('ring', ARTIFACT_RING))
+        cx, cy = element_center(widths, heights, ci, ri)
+        rw, rh = required_cell(it)
+        ring = Ring(cx - rw / 2.0, cy - rh / 2.0, rw, rh,
+                    it.get('ring', ARTIFACT_RING))
+        places = artifact_rects(it, ring.x0, ring.y0, ring.w, ring.h)
+        taken = []
+        todo = []
         for pl in places:
+            art = pl['art']
+            rect = (pl['x'], pl['y'], art['w'], art['h'])
+            if _art_blocked(rect, segs):
+                todo.append(pl)
+            else:
+                taken.append(rect)
+        for pl in todo:
             art = pl['art']
             w, h = art['w'], art['h']
             x, y = pl['x'], pl['y']
-            if not _art_blocked((x, y, w, h), segs):
-                continue
-            horiz = art['horizontal']
-            # 1) сдвиг вдоль своей полосы кольца
-            lo, hi = ring.span('b' if horiz else 'r', w, h)
-            cur = x if horiz else y
+            # 1) сдвиг вдоль своей (нижней) полосы кольца
+            lo, hi = ring.span('b', w, h)
             best = None
             if hi >= lo - 1e-9:
                 cands = {lo, hi}
                 for p, q in segs:
-                    if horiz:
-                        cands.add(min(p[0], q[0]) - w)
-                        cands.add(max(p[0], q[0]))
-                    else:
-                        cands.add(min(p[1], q[1]) - h)
-                        cands.add(max(p[1], q[1]))
-                for c in sorted(cands, key=lambda t: abs(t - cur)):
+                    cands.add(min(p[0], q[0]) - w)
+                    cands.add(max(p[0], q[0]))
+                for c in sorted(cands, key=lambda t: (abs(t - x), t)):
                     if c < lo - 1e-9 or c > hi + 1e-9:
                         continue
-                    rect = (c, y, w, h) if horiz else (x, c, w, h)
-                    if not _art_blocked(rect, segs):
+                    rect = (c, y, w, h)
+                    if not _art_blocked(rect, segs) \
+                            and not _art_rects_hit(rect, taken):
                         best = c
                         break
             if best is not None:
-                if horiz:
-                    pl['x'] = best
-                else:
-                    pl['y'] = best
+                pl['x'] = best
+                taken.append((pl['x'], pl['y'], w, h))
                 continue
-            # 2) другая полоса кольца — по часовой от текущей
-            band = 'b' if horiz else 'r'
-            order = ['r', 'b', 'l', 't']
-            k = order.index(band)
-            for nb in order[k + 1:] + order[:k]:
+            # 2) другая полоса кольца: левее, выше, правее
+            for nb in ('l', 't', 'r'):
+                across = w if nb in ('l', 'r') else h
+                if ring.r < across + 2 * ARTIFACT_GAP - EPS:
+                    continue
                 cand = ring.center(nb, w, h)
-                if not _art_blocked((cand[0], cand[1], w, h), segs):
+                rect = (cand[0], cand[1], w, h)
+                if not _art_blocked(rect, segs) \
+                        and not _art_rects_hit(rect, taken):
                     pl['x'], pl['y'] = cand
                     break
+            taken.append((pl['x'], pl['y'], w, h))
         out[it['id']] = places
     return out
 

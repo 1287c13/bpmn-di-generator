@@ -266,28 +266,21 @@ def required_cell(item):
     """Требуемый размер ячейки: габарит элемента + резервы + артефакты.
 
     Модель нижнего уровня (резервы слота) считается, хотя и не рисуется:
-    кольцо резерва артефактов толщиной R = max(ARTIFACT_RING, толщина
+    кольцо резерва артефактов толщиной R = max(ARTIFACT_RING, высота
     привязанных артефактов + 2·ARTIFACT_GAP) — артефакт центрируется в полосе
     кольца и отстоит от резерва элемента (объекта) и от края ячейки не меньше
-    чем на G = ARTIFACT_GAP. Артефакт лежит вдоль длинной стороны
-    (горизонтальный — в полосу над/под элементом, вертикальный — в боковую),
-    и его длина должна влезть в свободный отрезок кольца вне конфликтных зон
-    (отступ max(L, G) от углов) — поэтому ячейка растёт и под длину артефакта.
-    Артефакты одной полосы лежат рядком через тот же gap (`artifact_rects`) —
-    полоса растёт под сумму их длин и зазоров; для одного артефакта это
-    прежнее правило `длина + 2·ring + 2·gap`. То же в прототипе (required_cell).
+    чем на G = ARTIFACT_GAP. **Все** артефакты элемента лежат рядком в нижней
+    полосе кольца (`artifact_rects`), вне конфликтных зон (отступ max(L, G)
+    от углов), поэтому ячейка растёт под длину рядка — по горизонтали.
+    То же в прототипе (required_cell).
     """
     ring = item.get('ring', ARTIFACT_RING)
     gap = max(LINE_BAND, ARTIFACT_GAP)
     w = item['w'] + 2 * ring
     h = item['h'] + 2 * LINE_BAND + 2 * ring
-    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
-    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    if horiz:
-        w = max(w, sum(a['w'] for a in horiz) + gap * (len(horiz) + 1)
-                + 2 * ring)
-    if vert:
-        h = max(h, sum(a['h'] for a in vert) + gap * (len(vert) + 1)
+    arts = list(item.get('artifacts', ()))
+    if arts:
+        w = max(w, sum(a['w'] for a in arts) + gap * (len(arts) + 1)
                 + 2 * ring)
     return w, h
 
@@ -311,8 +304,8 @@ def build_network(diagram, sp_id=None):
             label = dict(label, text=diagram.nodes[eid]['name'])
         arts = artifacts.get(eid, [])
         ring = ARTIFACT_RING
-        if arts:                    # кольцо под артефакты + зазор G с двух сторон
-            ring = max(ring, max(a['thickness'] for a in arts)
+        if arts:                    # кольцо под артефакты: высота + зазор G с двух сторон
+            ring = max(ring, max(a['h'] for a in arts)
                        + 2 * ARTIFACT_GAP)
         items.append({
             'id': eid,
@@ -376,14 +369,13 @@ def element_center(widths, heights, col_idx, row_idx):
 def artifact_rects(item, x0, y0, cell_w, cell_h):
     """Где лежат артефакты элемента в кольце его ячейки (координаты сетки).
 
-    Модель нижнего уровня: резерв артефактов — кольцо по периметру ячейки
+    Модель нижнего уровня: резерв артефактов — кольцо по периметру кольца
     толщиной ring; конфликтные зоны (продолжение полос резерва линий в
-    кольцо) — отрезки от углов, артефакты их не занимают. Свободные отрезки
-    кольца: по горизонтали [R+gap, W-R-gap], по вертикали [R+gap, H-R-gap],
-    где gap = max(L, G); артефакт в полосе кольца центрирован, поэтому его
-    зазор до резерва элемента (объекта) и до края ячейки — G = ARTIFACT_GAP.
-    Горизонтальные артефакты кладутся в нижнюю полосу кольца, вертикальные —
-    в правую (центрируются в свободном отрезке; несколько — рядком).
+    кольцо) — отрезки от углов, артефакты их не занимают. Свободный отрезок
+    нижней полосы: [R+gap, W-R-gap], где gap = max(L, G); артефакт в полосе
+    центрирован, поэтому его зазор до резерва элемента (объекта) и до края
+    кольца — G = ARTIFACT_GAP. **Все** артефакты элемента кладутся рядком в
+    нижнюю полосу кольца (центрируются в свободном отрезке).
 
     Возвращает [{'art': артефакт, 'x', 'y'}] — левый верхний угол габарита
     артефакта в координатах сетки.
@@ -391,24 +383,16 @@ def artifact_rects(item, x0, y0, cell_w, cell_h):
     ring = item.get('ring', ARTIFACT_RING)
     gap = max(LINE_BAND, ARTIFACT_GAP)          # отступ от углов/зон + зазор
     out = []
-    horiz = [a for a in item.get('artifacts', ()) if a['horizontal']]
-    if horiz:
-        span0, span1 = x0 + ring + gap, x0 + cell_w - ring - gap
-        total = sum(a['w'] for a in horiz) + gap * (len(horiz) - 1)
-        cx = span0 + max(0.0, (span1 - span0 - total) / 2.0)
-        for art in horiz:
-            fy = y0 + cell_h - ring + (ring - art['h']) / 2.0
-            out.append({'art': art, 'x': cx, 'y': fy})
-            cx += art['w'] + gap
-    vert = [a for a in item.get('artifacts', ()) if not a['horizontal']]
-    if vert:
-        span0, span1 = y0 + ring + gap, y0 + cell_h - ring - gap
-        total = sum(a['h'] for a in vert) + gap * (len(vert) - 1)
-        cy = span0 + max(0.0, (span1 - span0 - total) / 2.0)
-        for art in vert:
-            fx = x0 + cell_w - ring + (ring - art['w']) / 2.0
-            out.append({'art': art, 'x': fx, 'y': cy})
-            cy += art['h'] + gap
+    arts = list(item.get('artifacts', ()))
+    if not arts:
+        return out
+    span0, span1 = x0 + ring + gap, x0 + cell_w - ring - gap
+    total = sum(a['w'] for a in arts) + gap * (len(arts) - 1)
+    cx = span0 + max(0.0, (span1 - span0 - total) / 2.0)
+    for art in arts:
+        fy = y0 + cell_h - ring + (ring - art['h']) / 2.0
+        out.append({'art': art, 'x': cx, 'y': fy})
+        cx += art['w'] + gap
     return out
 
 

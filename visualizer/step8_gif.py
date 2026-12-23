@@ -142,7 +142,7 @@ def svg_frame(geom, plan, items, frame=None, strip=None):
     for fl in _unnamed(geom['msg_flows'], 'message'):
         parts.append(flow_svg(fl, X, Y, s, k))
     for a in geom['assoc']:
-        parts.append(assoc_svg(a['p0'], a['p1'], X, Y, s, k))
+        parts.append(assoc_svg(a['waypoints'], X, Y, s, k))
     for lab in geom['labels']:
         parts.append(label_svg(lab, X, Y, s, k))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
