@@ -2832,12 +2832,25 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
     return None
 
 
-def min_gap(boxes, axis):
-    """Минимальный зазор между соседними элементами по оси (0 — X, 1 — Y).
+def min_gap(boxes, axis, rings=None):
+    """Минимальное расстояние схемы по оси (0 — X, 1 — Y).
 
-    Соседние — элементы с перекрытием проекций на другую ось; зазор —
-    расстояние между обращёнными сторонами. Это «минимальное расстояние»
-    схемы: сдвиг полосы не делает зазор меньше него.
+    Соседние элементы — пары с перекрытием проекций на другую ось. С
+    `rings` ({id: толщина кольца резерва}, шаг 3) — расстояние, которое
+    модель резервирует соседним элементам: сумма ИХ СОБСТВЕННЫХ резервов по
+    оси (`required_cell`): по X — кольцо с каждой стороны (`ring(a) +
+    ring(b)`), по Y — полоса резерва линий плюс кольцо
+    (`2·LINE_BAND + ring(a) + ring(b)`). Без `rings` — фактический
+    минимальный зазор входной раскладки между обращёнными сторонами (для
+    сверки).
+
+    Фактический зазор как «минимальное расстояние схемы» не годится: строка
+    и столбец сетки общие для всех элементов полосы, и кольцо артефакта
+    одного элемента растягивает всю полосу — зазор между двумя ветками
+    подпроцесса оказывается раздут этим кольцом (md_y = 133.2 при резерве
+    пары 36), после чего правило «зазор ≥ md + SPACE» запрещает нижней ветке
+    подняться, хотя между ветками пусто. Резерв — свойство самой пары
+    сближаемых элементов, а не соседей по общей полосе сетки.
     """
     best = None
     ids = list(boxes)
@@ -2845,15 +2858,27 @@ def min_gap(boxes, axis):
         for j in range(i + 1, len(ids)):
             a, b = boxes[ids[i]], boxes[ids[j]]
             if axis == 0:       # X: перекрытие по Y
-                if a[1] + EPS < b[1] + b[3] and b[1] + EPS < a[1] + a[3]:
-                    g = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
-                    if g > EPS:
-                        best = g if best is None else min(best, g)
+                if not (a[1] + EPS < b[1] + b[3]
+                        and b[1] + EPS < a[1] + a[3]):
+                    continue
             else:               # Y: перекрытие по X
-                if a[0] + EPS < b[0] + b[2] and b[0] + EPS < a[0] + a[2]:
+                if not (a[0] + EPS < b[0] + b[2]
+                        and b[0] + EPS < a[0] + a[2]):
+                    continue
+            if rings is not None:            # резерв пары (шаг 3)
+                ra = rings.get(ids[i])
+                rb = rings.get(ids[j])
+                if ra is None or rb is None:
+                    continue
+                g = ra + rb if axis == 0 else 2 * LINE_BAND + ra + rb
+            else:                            # фактический зазор
+                if axis == 0:
+                    g = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
+                else:
                     g = max(a[1], b[1]) - min(a[1] + a[3], b[1] + b[3])
-                    if g > EPS:
-                        best = g if best is None else min(best, g)
+                if g <= EPS:
+                    continue
+            best = g if best is None else min(best, g)
     return best
 
 
@@ -2980,7 +3005,8 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
 
     boxes — {id: [x, y, w, h]} (чистые координаты входной раскладки);
     cols, rows — полосы (capture); md_x, md_y — минимальные расстояния
-    схемы (min_gap по входной раскладке); arts — габариты артефактов
+    схемы (min_gap с rings: резерв соседних элементов — кольцо по X,
+    полоса линий плюс кольцо по Y); arts — габариты артефактов
     относительно своих элементов (artifact_offsets); space — константа
     SPACE (запас пространства между объектами).
 
@@ -3378,8 +3404,9 @@ def layout_structure(diagram, sp_id=None):
     boxes0 = {k: list(v) for k, v in boxes0.items()}
     fds = state_f['flow_defs']
     cols, rows = capture(state_f, items)
-    md_x = min_gap(boxes0, 0)
-    md_y = min_gap(boxes0, 1)
+    rings = {it['id']: it.get('ring', ARTIFACT_RING) for it in items}
+    md_x = min_gap(boxes0, 0, rings)      # минимальное расстояние схемы —
+    md_y = min_gap(boxes0, 1, rings)      # резерв соседних элементов (шаг 3)
     places0 = geometry(state_f, diagram, grid, items)['places']
     arts = artifact_offsets(places0, boxes0)
     roles_of = {it['id']: it['role'] for it in items}
