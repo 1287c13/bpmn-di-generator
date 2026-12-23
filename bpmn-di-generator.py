@@ -419,6 +419,9 @@ class Diagram:
                     'w': float(bounds.get('width')),
                     'h': float(bounds.get('height')),
                 }
+                expanded = el.get('isExpanded')   # подпроцесс: свёрнут/развёрнут
+                if expanded is not None:
+                    data['isExpanded'] = expanded
                 label = el.find('bpmndi:BPMNLabel', NS)
                 if label is not None:
                     lb = label.find('dc:Bounds', NS)
@@ -704,16 +707,25 @@ def element_size(diagram, eid):
     меньше формы из DI: h = max(h_DI, строки·LINE_H + 2·TEXT_PAD).
     У событий и шлюзов имя — внешняя подпись (её ставит шаг 7), их размер —
     форма из DI; подписи стрелок в расчёт не входят.
+
+    Свёрнутый подпроцесс (isExpanded="false" в исходном DI) — не структура,
+    а форма: ширина — из DI (стандартная, не меняется), высота — по имени
+    внутри фигуры (как у задачи). Его внутренности не раскладываются —
+    собственная структура есть только у развёрнутого контейнера.
     """
-    if diagram.nodes[eid]['tag'] in CONTAINER_TAGS:
+    node = diagram.nodes[eid]
+    tag = node['tag']
+    if tag in CONTAINER_TAGS and not is_collapsed(diagram, eid):
         child = layout_structure(diagram, eid)       # рекурсия: стек вызовов
         size = subprocess_size(child['geom'])
         size['layout'] = child
         return size
     b = diagram.di_shapes[eid]
     w, h = b['w'], b['h']
-    node = diagram.nodes[eid]
-    if node['tag'] in TEXT_INSIDE_TAGS and (node['name'] or '').strip():
+    # имя внутри фигуры: задача или свёрнутый подпроцесс; у развёрнутого
+    # контейнера имя — в полосе заголовка (её считает subprocess_size)
+    name_inside = tag in TEXT_INSIDE_TAGS or tag in CONTAINER_TAGS
+    if name_inside and (node['name'] or '').strip():
         lines = text_lines(node['name'].strip(), w - 2 * TEXT_PAD)
         h = max(h, len(lines) * LINE_H + 2 * TEXT_PAD)
     return {
@@ -721,6 +733,15 @@ def element_size(diagram, eid):
         'shape': {'dx': 0.0, 'dy': 0.0, 'w': w, 'h': h},
         'label': None,
     }
+
+
+def is_collapsed(diagram, eid):
+    """Подпроцесс-контейнер свёрнут в исходном DI (isExpanded="false").
+
+    Свёрнутый подпроцесс рисуется формой (как задача) и своей структуры не
+    разворачивает; его размер считает element_size, как у задачи.
+    """
+    return diagram.di_shapes.get(eid, {}).get('isExpanded') == 'false'
 
 
 def role_of(diagram, eid):
@@ -3237,8 +3258,10 @@ def subprocess_size(geom):
     Габарит содержимого внутренней раскладки плюс рамка: поле
     SUBPROCESS_PAD слева, справа и снизу и полоса имени SUBPROCESS_HEADER
     сверху (имя подпроцесса рисуется внутри фигуры, у верхнего края).
-    Пустая структура — габарит содержимого 0×0, размер — сама рамка
-    (2·SUBPROCESS_PAD × SUBPROCESS_HEADER + SUBPROCESS_PAD = 40 × 53.2).
+    Пустая структура развёрнутого подпроцесса — габарит содержимого 0×0,
+    размер — сама рамка (2·SUBPROCESS_PAD × SUBPROCESS_HEADER + SUBPROCESS_PAD
+    = 40 × 53.2). Свёрнутый подпроцесс (isExpanded="false") сюда не попадает:
+    его размер считает element_size как форму (см. is_collapsed).
     """
     x0, y0, x1, y1 = content_bbox(geom)
     w = (x1 - x0) + 2 * SUBPROCESS_PAD
