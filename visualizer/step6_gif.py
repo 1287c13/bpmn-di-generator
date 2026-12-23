@@ -46,9 +46,9 @@ GIF_NAME = 'step-06-message-association.gif'
 PNG_NAME = 'step-06-message-association.png'
 
 
-def assoc_svg(p0, p1, X, Y, s, k):
-    """Линия ассоциации: прямая пунктиром-точками (без наконечника)."""
-    d = 'M%.2f %.2fL%.2f %.2f' % (X(p0[0]), Y(p0[1]), X(p1[0]), Y(p1[1]))
+def assoc_svg(wps, X, Y, s, k):
+    """Линия ассоциации: ломаная пунктиром-точками (без наконечника)."""
+    d = 'M' + 'L'.join('%.2f %.2f' % (X(p[0]), Y(p[1])) for p in wps)
     return ('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f" '
             'stroke-dasharray="%.1f %.1f" stroke-linecap="round"/>'
             % (d, INK, ASSOC_SW * k, ASSOC_DASH[0] * k, ASSOC_DASH[1] * k))
@@ -103,7 +103,7 @@ def svg_frame(geom, plan, items, msg_flows, n_msg, assoc_lines, n_assoc):
     for fl in msg_flows[:n_msg]:                    # сообщения
         parts.append(flow_svg(fl, X, Y, s, k))
     for a in assoc_lines[:n_assoc]:                 # ассоциации
-        parts.append(assoc_svg(a['p0'], a['p1'], X, Y, s, k))
+        parts.append(assoc_svg(a['waypoints'], X, Y, s, k))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
             'viewBox="0 0 %d %d"><rect x="0" y="0" width="%d" height="%d" '
             'fill="#FFFFFF"/>%s</svg>'
@@ -135,8 +135,11 @@ def build_message_flows(diagram, boxes):
 
 
 def build_associations(diagram, boxes, places):
-    """Линии ассоциаций: прямая от элемента к его артефакту (порядок XML)."""
-    return msg6.association_lines(diagram, boxes, places)
+    """Линии ассоциаций: прямая к артефакту; элемент↔элемент — трасса
+    сообщения (порядок XML; сдвиг — от уже проложенных линий сообщений)."""
+    msg = msg6.route_message_flows(diagram, boxes)
+    return msg6.association_lines(diagram, boxes, places,
+                                  avoid=[f['waypoints'] for f in msg])
 
 
 PAGE = ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
@@ -199,8 +202,8 @@ def probe(msg_flows, assoc_lines):
                                    ' '.join('(%.1f,%.1f)' % p
                                             for p in fl['waypoints'])))
     for a in assoc_lines:
-        print('  %-14s %.1f,%.1f -> %.1f,%.1f'
-              % (a['id'], a['p0'][0], a['p0'][1], a['p1'][0], a['p1'][1]))
+        print('  %-14s %s' % (a['id'], ' '.join('(%.1f,%.1f)' % p
+                                                for p in a['waypoints'])))
 
 
 def main(probe_only=False):

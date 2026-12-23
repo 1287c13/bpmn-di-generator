@@ -119,7 +119,8 @@ def geometry(state, diagram, grid, items):
     places = resolve_artifacts(grid, items, state['widths'], state['heights'],
                                flow_map, slots=state['pos'])
     msg_flows = msg6.route_message_flows(diagram, boxes)
-    assoc = msg6.association_lines(diagram, boxes, places)
+    assoc = msg6.association_lines(diagram, boxes, places,
+                                   avoid=[f['waypoints'] for f in msg_flows])
     segs = []
     for f in flows:
         wps = f['waypoints']
@@ -130,7 +131,8 @@ def geometry(state, diagram, grid, items):
         for p, q in zip(wps, wps[1:]):
             segs.append(('msg:' + f['id'], p, q))
     for a in assoc:
-        segs.append(('assoc:' + a['id'], a['p0'], a['p1']))
+        for p, q in zip(a['waypoints'], a['waypoints'][1:]):
+            segs.append(('assoc:' + a['id'], p, q))
     arts = []
     for pls in places.values():
         for pl in pls:
@@ -186,7 +188,8 @@ def collect_labels(diagram, items, geo):
             continue
         w, h, lines = plate_size(name)
         out.append({'kind': 'assoc', 'id': a['id'], 'text': name, 'w': w,
-                    'h': h, 'lines': lines, 'p0': a['p0'], 'p1': a['p1']})
+                    'h': h, 'lines': lines, 'p0': a['p0'], 'p1': a['p1'],
+                    'waypoints': a['waypoints']})
     return out
 
 
@@ -289,6 +292,8 @@ def candidates(lab, geo):
             return exit_candidates(wps[0], wps[1], w, h)
         return bend_candidates(wps[1], w, h)
     if kind == 'message':
+        return msg_candidates(lab['waypoints'], w, h)
+    if len(lab.get('waypoints') or ()) > 2:      # ассоциация — трасса как у сообщения
         return msg_candidates(lab['waypoints'], w, h)
     return assoc_candidates(lab['p0'], lab['p1'], w, h)
 

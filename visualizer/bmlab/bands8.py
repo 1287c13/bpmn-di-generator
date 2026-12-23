@@ -521,7 +521,8 @@ def label_geo(boxes, flows, msg_flows, assoc, places):
         for p, q in zip(f['waypoints'], f['waypoints'][1:]):
             segs.append(('msg:' + f['id'], p, q))
     for a in assoc:
-        segs.append(('assoc:' + a['id'], a['p0'], a['p1']))
+        for p, q in zip(a['waypoints'], a['waypoints'][1:]):
+            segs.append(('assoc:' + a['id'], p, q))
     arts = [(pl['x'], pl['y'], pl['art']['w'], pl['art']['h'])
             for pls in places.values() for pl in pls]
     W = max([b[0] + b[2] for b in boxes.values()]
@@ -657,7 +658,8 @@ def geometry(diagram, items, fds, boxes, places0, boxes0, cols=None, rows=None,
         flows = derive(fds, boxes)
         places = move_artifacts(places0, boxes0, boxes)
         msg = msg6.route_message_flows(diagram, bt)
-        assoc = msg6.association_lines(diagram, bt, places)
+        assoc = msg6.association_lines(diagram, bt, places,
+                                       avoid=[f['waypoints'] for f in msg])
         geo = label_geo(bt, flows, msg, assoc, places)
         try:
             labels = place_labels(diagram, items, geo)
@@ -684,7 +686,8 @@ def _labels_ok(diagram, items, fds, boxes, places0, boxes0):
         flows = derive(fds, boxes)
         places = move_artifacts(places0, boxes0, boxes)
         msg = msg6.route_message_flows(diagram, bt)
-        assoc = msg6.association_lines(diagram, bt, places)
+        assoc = msg6.association_lines(diagram, bt, places,
+                                       avoid=[f['waypoints'] for f in msg])
         geo = label_geo(bt, flows, msg, assoc, places)
         place_labels(diagram, items, geo)
         return True

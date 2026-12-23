@@ -95,15 +95,30 @@ def _h_clear(x0, x1, y, boxes, skip):
 
 
 def route_ports(src_id, tgt_id, boxes):
-    """Порты message flow: (xs, y_s, xt, y_t, вниз?). Створы по положению цели."""
+    """Порты линии сообщения/ассоциации: (xs, y_s, xt, y_t, режим).
+
+    У элемента четыре створа (модель ячейки задачи, шаг 2): два исходящих —
+    сверху и снизу, два входящих — сверху и снизу. Створ выбирается по
+    положению цели (сравнение центров по вертикали):
+      * цель ниже ('down') — выход снизу слева (исходящий нижний), вход
+        сверху слева (входящий верхний);
+      * цель выше ('up') — выход сверху справа (исходящий верхний), вход
+        снизу справа (входящий нижний);
+      * цель на уровне ('level') — выход вниз из исходящего нижнего створа
+        (снизу слева), вход снизу в входящий нижний створ (снизу справа):
+        линия обходит оба элемента по полосе под ними.
+    """
     sx, sy, sw, sh = boxes[src_id]
     tx, ty, tw, th = boxes[tgt_id]
-    down = (ty + th / 2.0) > (sy + sh / 2.0) + EPS      # цель ниже
-    if down:
+    dy = (ty + th / 2.0) - (sy + sh / 2.0)
+    if dy > EPS:                                       # цель ниже
         return (stub_l(boxes[src_id]), sy + sh,        # низ, слева
-                stub_l(boxes[tgt_id]), ty, True)       # верх, слева
-    return (stub_r(boxes[src_id]), sy,                 # верх, справа
-            stub_r(boxes[tgt_id]), ty + th, False)     # низ, справа
+                stub_l(boxes[tgt_id]), ty, 'down')      # верх, слева
+    if dy < -EPS:                                      # цель выше
+        return (stub_r(boxes[src_id]), sy,             # верх, справа
+                stub_r(boxes[tgt_id]), ty + th, 'up')   # низ, справа
+    return (stub_l(boxes[src_id]), sy + sh,             # на уровне: низ, слева
+            stub_r(boxes[tgt_id]), ty + th, 'level')    # вход снизу, справа
 
 
 def _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
@@ -173,46 +188,60 @@ def _nudge_verticals(wps, others, eps=EPS):
 
 
 def message_route(src_id, tgt_id, boxes, avoid=()):
-    """Трасса message flow: waypoints от створа источника к створу цели.
+    """Трасса message flow (и ассоциации «элемент ↔ элемент»): порты + коридор.
 
     boxes — {id: (x, y, w, h)} габариты элементов раскладки.
-    avoid — трассы уже проложенных линий сообщений (порядок XML): если
-    коридор новой линии накладывается на коридор уже проложенной, уровень
-    коридора сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для
-    цели ниже, вверх для цели выше) — пока наложения нет.
+    avoid — трассы уже проложенных линий (порядок XML): если коридор новой
+    линии накладывается на коридор уже проложенной, уровень коридора
+    сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для цели ниже
+    и для цели на уровне, вверх для цели выше) — пока наложения нет.
+
+    Цель на уровне (центры по вертикали равны): створы — исходящий нижний у
+    источника и входящий нижний у цели (см. route_ports), коридор — полоса
+    под обоими створами (max(низ источника, низ цели) + BAND).
     """
-    xs, ys0, xt, yt, down = route_ports(src_id, tgt_id, boxes)
+    xs, ys0, xt, yt, mode = route_ports(src_id, tgt_id, boxes)
     skip = (src_id, tgt_id)
     if abs(xs - xt) < EPS:
         return [(xt, ys0), (xt, yt)]       # отход в бок = 0: падает по прямой
-    if down:                                # цель ниже: падение сверху вниз
+    if mode == 'down':                     # цель ниже: падение сверху вниз
         cands = {ys0 + BAND, yt - BAND}
-    else:                                   # цель выше / на уровне
+    elif mode == 'up':                     # цель выше
         cands = {ys0 - BAND, yt + BAND}
+    else:                                  # цель на уровне: полоса под обоими
+        base = max(ys0, yt)
+        cands = {base + BAND}
     for bid, (bx, by, bw, bh) in boxes.items():
         if bid in skip:
             continue
         if bx < xt < bx + bw:
-            if down and by + bh <= yt + EPS:
+            if mode == 'down' and by + bh <= yt + EPS:
                 cands.add(by + bh + BAND)   # полоса под препятствием
-            elif (not down) and by >= yt - EPS:
+            elif mode == 'up' and by >= yt - EPS:
                 cands.add(by - BAND)        # полоса над препятствием
-    for Y in sorted(cands, reverse=not down):
-        if down:
+            elif mode == 'level' and by >= yt - EPS:
+                cands.add(by - BAND)        # полоса над препятствием ниже
+    for Y in sorted(cands, reverse=(mode == 'up')):
+        if mode == 'down':
             if Y < ys0 + BAND - EPS or Y > yt + EPS:
                 continue
-        else:
+        elif mode == 'up':
             if Y > ys0 - BAND + EPS or Y < yt - EPS:
+                continue
+        else:
+            if Y < max(ys0, yt) + BAND - EPS:
                 continue
         if not _level_clear(xs, ys0, xt, yt, Y, boxes, skip):
             continue
         wps = [(xs, ys0), (xs, Y), (xt, Y), (xt, yt)]
         if not avoid or not _corridor_conflict(wps, avoid):
             return _nudge_verticals(wps, avoid)
-        step = CONFLICT_SHIFT if down else -CONFLICT_SHIFT
+        step = -CONFLICT_SHIFT if mode == 'up' else CONFLICT_SHIFT
         for k in range(1, CONFLICT_TRIES + 1):
             Y2 = Y + step * k
-            if (down and Y2 > yt + EPS) or ((not down) and Y2 < yt - EPS):
+            if mode == 'down' and Y2 > yt + EPS:
+                break
+            if mode == 'up' and Y2 < yt - EPS:
                 break
             if not _level_clear(xs, ys0, xt, yt, Y2, boxes, skip):
                 continue
@@ -243,20 +272,37 @@ def route_message_flows(diagram, boxes):
     return out
 
 
-def association_lines(diagram, boxes, places):
-    """Линии ассоциаций: [{id, p0, p1}] по порядку XML (прямая элемент—артефакт).
+def association_lines(diagram, boxes, places, avoid=()):
+    """Линии ассоциаций по порядку XML: [{id, waypoints, ...}].
 
     places — {id элемента: [{'art', 'x', 'y'}, ...]} (размещение артефактов
-    в кольцах ячеек, arrows4.resolve_artifacts). Ассоциация связывает элемент
-    с артефактом; линия — от контура элемента к контуру артефакта.
+    в кольцах ячеек, arrows4.resolve_artifacts).
+      * ассоциация «элемент ↔ артефакт» — прямая: от контура элемента к
+        контуру артефакта ({'p0', 'p1'}, waypoints = [p0, p1]);
+      * ассоциация «элемент ↔ элемент» (оба конца — элементы структуры,
+        например задача → подпроцесс) — трасса как у потока сообщений
+        (message_route): по каналу резерва линий, выход вниз из исходящего
+        нижнего створа, вход снизу в входящий нижний створ, со сдвигом
+        относительно уже проложенных линий (avoid — трассы потоков сообщений
+        и ранее проложенных таких же ассоциаций).
     """
     out = []
+    routed = list(avoid)
     for aid, a in diagram.associations.items():
         src, tgt = a['source'], a['target']
         if src in boxes and tgt in diagram.artifacts:
             elem, art = src, tgt
         elif tgt in boxes and src in diagram.artifacts:
             elem, art = tgt, src
+        elif src in boxes and tgt in boxes:
+            # элемент ↔ элемент: геометрия как у потока сообщений
+            wps = message_route(src, tgt, boxes, avoid=routed)
+            routed.append(wps)
+            out.append({'id': aid, 'waypoints': wps,
+                        'p0': wps[0], 'p1': wps[-1],
+                        'name': a.get('name', ''),
+                        'source': src, 'target': tgt})
+            continue
         else:
             continue
         rect = None
@@ -268,7 +314,7 @@ def association_lines(diagram, boxes, places):
         if rect is None:
             continue
         p0, p1 = association_route(boxes[elem], rect)
-        out.append({'id': aid, 'p0': p0, 'p1': p1,
+        out.append({'id': aid, 'p0': p0, 'p1': p1, 'waypoints': [p0, p1],
                     'name': a.get('name', ''), 'element': elem, 'artifact': art})
     return out
 

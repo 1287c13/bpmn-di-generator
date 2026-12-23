@@ -820,11 +820,7 @@
         <bpmndi:BPMNLabel><dc:Bounds x="581.79" y="250.6" width="54" height="26.4" /></bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="Association_2_di" bpmnElement="Association_2">
-        <di:waypoint x="437" y="806.00927734375" />
-        <di:waypoint x="437" y="824.00927734375" />
-        <di:waypoint x="219" y="824.00927734375" />
-        <di:waypoint x="219" y="806.00927734375" />
-      </bpmndi:BPMNEdge>
+        <di:waypoint x="2105.09" y="756.6" /><di:waypoint x="2105.09" y="772.6" /><di:waypoint x="2021.09" y="772.6" /><di:waypoint x="2021.09" y="756.6" /></bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_1_di" bpmnElement="Flow_1">
         <di:waypoint x="244" y="38" /><di:waypoint x="504" y="38" /><di:waypoint x="504" y="260.6" /></bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_2_di" bpmnElement="Flow_2">
