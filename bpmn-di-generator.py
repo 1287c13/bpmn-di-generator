@@ -2832,56 +2832,6 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
     return None
 
 
-def min_gap(boxes, axis, rings=None):
-    """Минимальное расстояние схемы по оси (0 — X, 1 — Y).
-
-    Соседние элементы — пары с перекрытием проекций на другую ось. С
-    `rings` ({id: толщина кольца резерва}, шаг 3) — расстояние, которое
-    модель резервирует соседним элементам: сумма ИХ СОБСТВЕННЫХ резервов по
-    оси (`required_cell`): по X — кольцо с каждой стороны (`ring(a) +
-    ring(b)`), по Y — полоса резерва линий плюс кольцо
-    (`2·LINE_BAND + ring(a) + ring(b)`). Без `rings` — фактический
-    минимальный зазор входной раскладки между обращёнными сторонами (для
-    сверки).
-
-    Фактический зазор как «минимальное расстояние схемы» не годится: строка
-    и столбец сетки общие для всех элементов полосы, и кольцо артефакта
-    одного элемента растягивает всю полосу — зазор между двумя ветками
-    подпроцесса оказывается раздут этим кольцом (md_y = 133.2 при резерве
-    пары 36), после чего правило «зазор ≥ md + SPACE» запрещает нижней ветке
-    подняться, хотя между ветками пусто. Резерв — свойство самой пары
-    сближаемых элементов, а не соседей по общей полосе сетки.
-    """
-    best = None
-    ids = list(boxes)
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            a, b = boxes[ids[i]], boxes[ids[j]]
-            if axis == 0:       # X: перекрытие по Y
-                if not (a[1] + EPS < b[1] + b[3]
-                        and b[1] + EPS < a[1] + a[3]):
-                    continue
-            else:               # Y: перекрытие по X
-                if not (a[0] + EPS < b[0] + b[2]
-                        and b[0] + EPS < a[0] + a[2]):
-                    continue
-            if rings is not None:            # резерв пары (шаг 3)
-                ra = rings.get(ids[i])
-                rb = rings.get(ids[j])
-                if ra is None or rb is None:
-                    continue
-                g = ra + rb if axis == 0 else 2 * LINE_BAND + ra + rb
-            else:                            # фактический зазор
-                if axis == 0:
-                    g = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
-                else:
-                    g = max(a[1], b[1]) - min(a[1] + a[3], b[1] + b[3])
-                if g <= EPS:
-                    continue
-            best = g if best is None else min(best, g)
-    return best
-
-
 def capture(state, items):
     """Захват полос по сеточным идентификаторам — единственное место, где
     используется сетка: столбец и строка слота элемента (state['pos']).
@@ -2896,14 +2846,20 @@ def capture(state, items):
     return cols, rows
 
 
-def shift_limit(boxes, ids, axis, md, space=SPACE):
+def shift_limit(boxes, ids, axis, space=SPACE):
     """Предел сдвига полосы влево ('h') / вверх ('v') по элементам.
 
-    Минимальный зазор между элементом полосы и соседним статичным элементом
-    (перекрытие проекций на другую ось) минус минимальное расстояние схемы
-    md минус константа SPACE (пространство, остающееся между элементами);
-    плюс расстояние до границы 0 (крайняя полоса встаёт в 0). Если
-    предел ≤ 0 — полоса не двигается.
+    Зазор между элементом полосы и соседним статичным элементом (перекрытие
+    проекций на другую ось) не становится меньше константы SPACE — коридора
+    для прохода стрелок; плюс расстояние до границы 0 (крайняя полоса встаёт
+    в 0). Если предел ≤ 0 — полоса не двигается.
+
+    Коллайдер — то, что видно на схеме (форма элемента, габарит артефакта,
+    плашка подписи); пустой резерв ячейки (кольцо, полоса линий) коллайдером
+    не считается. Поэтому по вертикали и по горизонтали зазор одинаковый —
+    SPACE: форма элемента — весь его габарит (шаг 3), а фактическое
+    содержимое кольца (артефакты) и подписи проверяются в `valid_geo` /
+    `labels_ok` там, где оно есть.
     """
     lim = min(boxes[i][axis] for i in ids)          # до границы 0
     for m in ids:
@@ -2914,11 +2870,11 @@ def shift_limit(boxes, ids, axis, md, space=SPACE):
             if axis == 0:
                 if bm[1] + EPS < bs[1] + bs[3] and bs[1] + EPS < bm[1] + bm[3]:
                     if bs[0] + bs[2] <= bm[0] + EPS:
-                        lim = min(lim, bm[0] - (bs[0] + bs[2]) - md - space)
+                        lim = min(lim, bm[0] - (bs[0] + bs[2]) - space)
             else:
                 if bm[0] + EPS < bs[0] + bs[2] and bs[0] + EPS < bm[0] + bm[2]:
                     if bs[1] + bs[3] <= bm[1] + EPS:
-                        lim = min(lim, bm[1] - (bs[1] + bs[3]) - md - space)
+                        lim = min(lim, bm[1] - (bs[1] + bs[3]) - space)
     return max(lim, 0.0)
 
 
@@ -2993,7 +2949,7 @@ def _lane_limit(boxes, ids, arts, roles, lane_gap):
     return top - bottom - lane_gap
 
 
-def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
+def compact(fds, boxes, cols, rows, arts=(), space=SPACE,
             max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0,
             labels_ok=None, attached=None):
     """Полосное сжатие раскладки.
@@ -3004,11 +2960,9 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
     пока пара проходов даёт сдвиги.
 
     boxes — {id: [x, y, w, h]} (чистые координаты входной раскладки);
-    cols, rows — полосы (capture); md_x, md_y — минимальные расстояния
-    схемы (min_gap с rings: резерв соседних элементов — кольцо по X,
-    полоса линий плюс кольцо по Y); arts — габариты артефактов
+    cols, rows — полосы (capture); arts — габариты артефактов
     относительно своих элементов (artifact_offsets); space — константа
-    SPACE (запас пространства между объектами).
+    SPACE (зазор между видимыми объектами — коридор для прохода стрелок).
 
     roles — {id: роль} (дорожка элемента), lane_gap — мин. зазор между
     содержимым соседних дорожек: вертикальный проход не поднимает полосу
@@ -3032,7 +2986,7 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
             moved = 0
             for k in sorted(cols):
                 ids = cols[k]
-                lim = shift_limit(boxes, ids, 0, md_x, space)
+                lim = shift_limit(boxes, ids, 0, space)
                 if lim <= EPS:
                     continue
                 d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space,
@@ -3049,7 +3003,7 @@ def compact(fds, boxes, cols, rows, md_x, md_y, arts=(), space=SPACE,
             moved = 0
             for k in sorted(rows):
                 ids = rows[k]
-                lim = shift_limit(boxes, ids, 1, md_y, space)
+                lim = shift_limit(boxes, ids, 1, space)
                 if roles is not None:
                     lane_lim = _lane_limit(boxes, ids, arts, roles, lane_gap)
                     if lane_lim is not None:
@@ -3095,34 +3049,33 @@ def _bands_gap(boxes, prev_ids, ids, axis):
     return best
 
 
-def align_gaps(boxes, cols, rows, md_x, md_y, space=SPACE):
-    """Выравнивание зазоров после сжатия (шаг 8): «примерзшие» — раздвинуть.
+def align_gaps(boxes, cols, rows, space=SPACE):
+    """Выравнивание зазоров после сжатия (шаг 8): тесные — раздвинуть.
 
-    Полоса, которую нельзя двигать (зазор до полосы выше уже меньше
-    md + SPACE), «примерзает» с промежуточным зазором: например, полоса
-    выше ушла, зазор вырос с md до md + 18, а полоса не может ни подойти
-    (зазор станет меньше md + SPACE), ни отойти (сдвиги только к началу).
-    Зазор между полосами — либо исходный md, либо md + SPACE: промежуточный
-    (md < gap < md + SPACE) раздвигается до md + SPACE — полоса (и все
-    следующие) сдвигаются вправо (столбцы) / вниз (строки) на недостающее.
-    Сравнение — со всеми предыдущими полосами (не только с соседней по
-    индексу: полоса выше может не иметь элементов в этой части схемы).
+    Сдвиги идут только к началу (влево/вверх), поэтому полоса, которую
+    нельзя подтянуть (зазор до полосы выше уже меньше SPACE), «примерзает»
+    с тесным зазором — например, полоса из сетки пришла с зазором меньше
+    SPACE. Зазор между видимыми объектами соседних полос должен быть не
+    меньше SPACE: тесный (0 < gap < SPACE) раздвигается до SPACE — полоса
+    (и все следующие) сдвигаются вправо (столбцы) / вниз (строки) на
+    недостающее. Сравнение — со всеми предыдущими полосами (не только с
+    соседней по индексу: полоса выше может не иметь элементов в этой части
+    схемы).
     """
     boxes = {k: list(v) for k, v in boxes.items()}
-    for axis, maps, md in ((0, cols, md_x), (1, rows, md_y)):
+    for axis, maps in ((0, cols), (1, rows)):
         keys = sorted(maps)
         for i in range(1, len(keys)):
             gap = None
             for j in range(i):               # зазоры до всех предыдущих полос
                 g = _bands_gap(boxes, maps[keys[j]], maps[keys[i]], axis)
-                if g is not None and g > md + EPS:
+                if g is not None and g > EPS:
                     gap = g if gap is None else min(gap, g)
             if gap is None:
-                continue                     # исходных зазоров (≤ md) нет
-            target = md + space
-            if gap >= target - EPS:
-                continue                     # уже не меньше md + SPACE
-            delta = target - gap
+                continue                     # соседних пар нет
+            if gap >= space - EPS:
+                continue                     # уже не меньше SPACE
+            delta = space - gap
             for kk in keys[i:]:
                 for eid in maps[kk]:
                     boxes[eid][axis] += delta
@@ -3404,20 +3357,17 @@ def layout_structure(diagram, sp_id=None):
     boxes0 = {k: list(v) for k, v in boxes0.items()}
     fds = state_f['flow_defs']
     cols, rows = capture(state_f, items)
-    rings = {it['id']: it.get('ring', ARTIFACT_RING) for it in items}
-    md_x = min_gap(boxes0, 0, rings)      # минимальное расстояние схемы —
-    md_y = min_gap(boxes0, 1, rings)      # резерв соседних элементов (шаг 3)
     places0 = geometry(state_f, diagram, grid, items)['places']
     arts = artifact_offsets(places0, boxes0)
     roles_of = {it['id']: it['role'] for it in items}
     boxes_f, _log8 = compact(
-        fds, boxes0, cols, rows, md_x, md_y, arts,
+        fds, boxes0, cols, rows, arts,
         roles=roles_of, lane_gap=LANE_GAP,
         labels_ok=lambda nb: _labels_placeable(diagram, items, fds, nb,
                                                places0, boxes0),
         attached={it['id']: it['attached'] for it in items
                   if it.get('attached')})
-    boxes_f = align_gaps(boxes_f, cols, rows, md_x, md_y)   # примерзшие зазоры
+    boxes_f = align_gaps(boxes_f, cols, rows)   # тесные зазоры — до SPACE
     # подписи шага 8 — с раздвижением: подпись не помещается — полоса
     # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
     geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0,

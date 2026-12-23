@@ -8,8 +8,9 @@
 возможную величину; вертикальный: строки сверху вниз, сдвиг вверх; проходы
 повторяются до стабилизации (как шаг 5). Полоса движется целиком —
 выравнивание и геометрия внутри колонок/строк не меняются. Предел сдвига —
-минимальный зазор до соседних элементов минус минимальное расстояние схемы
-и корректность линий тока (тип стрелки заморожен с шага 4, ломаная по новым
+зазор до соседних видимых объектов не меньше SPACE (пустой резерв ячейки
+коллайдером не считается) и корректность линий тока (тип стрелки заморожен
+с шага 4, ломаная по новым
 координатам; единственное изменение — удаление вертикального звена, когда
 концы легли на одну горизонталь). Артефакты едут со своими элементами,
 потоки сообщений, ассоциации и подписи пересчитываются заново по правилам
@@ -211,13 +212,38 @@ def boxes_bbox(boxes):
     return min(xs), min(ys), max(x2), max(y2)
 
 
-def probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,
-          places0, labels7rec):
+def min_gap(boxes, axis):
+    """Фактический минимальный зазор между соседними боксами по оси (сверка).
+
+    Соседние — пары с перекрытием проекций на другую ось; зазор — между
+    обращёнными сторонами. В расчёте шага не участвует: коллайдер — сам
+    элемент (его форма), и зазор после сжатия — SPACE.
+    """
+    best = None
+    ids = list(boxes)
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            a, b = boxes[ids[i]], boxes[ids[j]]
+            if axis == 0:
+                if not (a[1] + bands8.EPS < b[1] + b[3]
+                        and b[1] + bands8.EPS < a[1] + a[3]):
+                    continue
+                g = max(a[0], b[0]) - min(a[0] + a[2], b[0] + b[2])
+            else:
+                if not (a[0] + bands8.EPS < b[0] + b[2]
+                        and b[0] + bands8.EPS < a[0] + a[2]):
+                    continue
+                g = max(a[1], b[1]) - min(a[1] + a[3], b[1] + b[3])
+            if g > bands8.EPS:
+                best = g if best is None else min(best, g)
+    return best
+
+
+def probe(boxes0, boxes_f, log, diagram, items, fds, places0, labels7rec):
     """Печать модели шага 8 (для сверки, без рендера)."""
     nh = sum(1 for e in log if e['axis'] == 'h')
     nv = len(log) - nh
-    print('moves: %d (h %d, v %d); min distance: X=%g Y=%g; SPACE=%g'
-          % (len(log), nh, nv, md_x, md_y, bands8.SPACE))
+    print('moves: %d (h %d, v %d); SPACE=%g' % (len(log), nh, nv, bands8.SPACE))
     for e in log:
         name = 'col' if e['axis'] == 'h' else 'row'
         print('  %s %2d  shift %8.2f  %s'
@@ -239,7 +265,7 @@ def probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,
     arects = bands8.art_rects(arts, boxes_f)
     print('flows valid:', bands8.valid(fds, boxes_f, geom['flows'], arects))
     print('gaps after: X=%g Y=%g'
-          % (bands8.min_gap(boxes_f, 0), bands8.min_gap(boxes_f, 1)))
+          % (min_gap(boxes_f, 0), min_gap(boxes_f, 1)))
     own = {fd['id']: (fd['src'], fd['tgt']) for fd in fds}
     cb = None
     for fl in geom['flows']:
@@ -268,21 +294,17 @@ def main(probe_only=False):
     boxes0 = {k: list(v) for k, v in boxes0.items()}
     fds = state_f['flow_defs']
     cols, rows = bands8.capture(state_f, items)
-    rings = {it['id']: it.get('ring', grid3.ARTIFACT_RING) for it in items}
-    md_x = bands8.min_gap(boxes0, 0, rings)   # минимальное расстояние схемы —
-    md_y = bands8.min_gap(boxes0, 1, rings)   # резерв соседних элементов
     places0 = labels7.geometry(state_f, diagram, grid, items)['places']
     arts = bands8.artifact_offsets(places0, boxes0)
     roles = {it['id']: it['role'] for it in items}
     boxes_f, log = bands8.compact(
-        fds, boxes0, cols, rows, md_x, md_y, arts,
+        fds, boxes0, cols, rows, arts,
         labels_ok=lambda nb: bands8._labels_ok(diagram, items, fds, nb,
                                                places0, boxes0),
         roles=roles, lane_gap=bands8.LANE_GAP)
 
     if probe_only:
-        probe(boxes0, boxes_f, log, md_x, md_y, diagram, items, fds,
-              places0, lab7)
+        probe(boxes0, boxes_f, log, diagram, items, fds, places0, lab7)
         return
 
     states = [boxes0] + [e['boxes'] for e in log]
