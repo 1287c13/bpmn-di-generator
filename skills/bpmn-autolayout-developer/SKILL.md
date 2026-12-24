@@ -142,8 +142,8 @@ for name in ('examples/1/1.bpmn', 'examples/2/2.bpmn'):
 
 Ожидания на 24.12.2026:
 
-- `examples/1` — 41 фигура, 44 ребра, ~6.3 с;
-- `examples/2` — 77 фигур, 68 рёбер, ~44 с;
+- `examples/1` — 41 фигура, 44 ребра, ~4–6 с;
+- `examples/2` — 77 фигур, 68 рёбер, ~47 с;
 - `examples/1` — эталон: если правка не должна менять пример 1, выход
   `generate_di_layer_xml` совпадает **байт-в-байт** с `examples/1/1-autolayout.bpmn`
   из предыдущего коммита (`git show HEAD:examples/1/1-autolayout.bpmn`);
