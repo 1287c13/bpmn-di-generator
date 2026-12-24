@@ -5,3 +5,5 @@
 /.idea/
 /venv/
 *__pycache__*
+# временные файлы сверки порта (пишет tests/bpmn-di/run.py)
+tests/bpmn-di/_*
