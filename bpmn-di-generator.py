@@ -8,7 +8,8 @@
     шаг 5     сжатие раскладки;
     шаг 6     потоки сообщений и ассоциации;
     шаг 7     подписи;
-    шаг 8     полосные сжатия.
+    шаг 8     полосные сжатия;
+    шаг 9     финальный сдвиг изолированных фрагментов (ловящие ссылки).
 
 Запуск: python bpmn-di-generator.py (нужен Python 3.8+).
 Окно: «Выбрать файл» → «Пересчитать di слой» → «Сохранить файл»;
@@ -16,7 +17,7 @@
 переписан DI-слой: фигуры элементов, артефакты, дорожки, рёбра линий
 тока, сообщений и ассоциаций, подписи.
 
-Файл организован по шагам алгоритма: разделы «Шаг 1» … «Шаг 8», затем
+Файл организован по шагам алгоритма: разделы «Шаг 1» … «Шаг 9», затем
 конвейер раскладки, запись DI-слоя и окно. В docstring каждой функции —
 ссылка на правила (readme.md, «Алгоритм: пересборка по шагам»).
 """
@@ -2560,7 +2561,13 @@ def bend_candidates(b, w, h):
 
 
 def msg_candidates(wps, w, h):
-    """Кандидаты подписи сообщения: у маркера стрелки, затем вдоль линии."""
+    """Кандидаты подписи сообщения: у маркера стрелки, затем вдоль линии.
+
+    «Вдоль линии» — середина отрезка сбоку от него: сначала горизонтальные
+    участки (под/над), затем вертикальные (справа/слева). Горизонтали идут
+    первыми — существующие раскладки не меняются; вертикали — запасной
+    вариант для трасс, у которых свободного места у горизонталей нет.
+    """
     out = []
     p, q = wps[-1], wps[-2]                        # последний отрезок — падение
     down = p[1] > q[1]
@@ -2575,6 +2582,11 @@ def msg_candidates(wps, w, h):
             mx = (a[0] + b[0]) / 2.0
             out.append(('mid-h-dn', (mx - w / 2.0, a[1] + OFFSET, w, h)))
             out.append(('mid-h-up', (mx - w / 2.0, a[1] - OFFSET - h, w, h)))
+    for a, b in zip(wps, wps[1:]):                 # середина вертикали
+        if abs(a[0] - b[0]) < EPS and abs(a[1] - b[1]) > EPS:
+            my = (a[1] + b[1]) / 2.0
+            out.append(('mid-v-r', (a[0] + OFFSET, my - h / 2.0, w, h)))
+            out.append(('mid-v-l', (a[0] - OFFSET - w, my - h / 2.0, w, h)))
     return out
 
 
@@ -3380,7 +3392,7 @@ class LabelNoPlace(ValueError):
         self.lab = lab
 
 
-def place_labels_geo(diagram, items, geo):
+def place_labels_geo(diagram, items, geo, kinds=None):
     """Подписи на чистой геометрии: те же сбор и кандидаты шага 7
     (collect_labels, candidates); берётся первый валидный кандидат.
 
@@ -3388,11 +3400,18 @@ def place_labels_geo(diagram, items, geo):
     (geometry_geo) раздвигает полосу подписи и повторяет проход — тесная
     геометрия раздвигается (как рост ячейки шага 7).
 
+    kinds — какие виды подписей ставить/проверять ({'element', 'flow',
+    'message', 'assoc'}); None — все. Шаг 9 проверяет сдвиг фрагмента без
+    линий сообщений и ассоциаций (`_labels_placeable`, kinds=('element',
+    'flow')): их трассы и подписи после сдвига считаются заново.
+
     Возвращает [{kind, id, text, w, h, lines, rect, place}] — как labels7.
     """
     placed = {}
     out = []
     for lab in collect_labels(diagram, items, geo):
+        if kinds is not None and lab['kind'] not in kinds:
+            continue
         chosen = None
         for name, rect in candidates(lab, geo):
             ok, _why = _valid(rect, geo, placed, bounded=False)
@@ -3478,23 +3497,35 @@ def _grow_label_band(lab, geo, boxes, cols, rows, granted):
     return None
 
 
-def _labels_placeable(diagram, items, fds, boxes, places0, boxes0):
+def _labels_placeable(diagram, items, fds, boxes, places0, boxes0,
+                      kinds=None, lines=True):
     """Подписи шага 8 размещаются на этой геометрии (без раздвижения).
 
     Проверка для сжатия (compact, labels_ok): сдвиг полосы, после которого
     подпись шага 7 не находит валидного кандидата, недопустим — сжатие не
     создаёт тесную геометрию.
+
+    kinds — какие виды подписей проверять ({'element', 'flow', 'message',
+    'assoc'}); None — все. lines — считать ли трассы потоков сообщений и
+    ассоциаций (они — препятствия для подписей); False — не считать вовсе.
+    Шаг 9 (сдвиг изолированного фрагмента) проверяет подписи элементов и
+    линий тока (kinds=('element', 'flow')) без линий сообщений и
+    ассоциаций (lines=False): это не коллайдеры фрагмента, после сдвига
+    они прокладываются заново.
     """
     try:
         bt = {k: tuple(v) for k, v in boxes.items()}
         flows = derive_geo(fds, boxes)
         places = move_artifacts(places0, boxes0, boxes)
-        msg = route_message_flows(diagram, bt)
-        assoc = association_lines(diagram, bt, places,
-                                  avoid=[f['waypoints'] for f in msg],
-                                  nested=nested_boxes(items, boxes))
+        if lines:
+            msg = route_message_flows(diagram, bt)
+            assoc = association_lines(diagram, bt, places,
+                                      avoid=[f['waypoints'] for f in msg],
+                                      nested=nested_boxes(items, boxes))
+        else:
+            msg, assoc = [], []
         geo = label_geo(bt, flows, msg, assoc, places)
-        place_labels_geo(diagram, items, geo)
+        place_labels_geo(diagram, items, geo, kinds=kinds)
         return True
     except LabelNoPlace:
         return False
@@ -3538,7 +3569,117 @@ def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
 
 
 # ============================================================================
-# Конвейер раскладки: шаги 1–8 → геометрия финала
+# Шаг 9. Финальный сдвиг изолированных фрагментов — pseudocode/step-09
+# ============================================================================
+
+def link_catch_roots(diagram, elems):
+    """Корни изолированных фрагментов — ловящие ссылки (link catch).
+
+    Событие-ссылка «ловит» одноимённый выброс (`link_pairs` шага 1): выброс
+    остаётся в своей ветке, а с ловящей ссылки начинается отдельный поток
+    структуры — кандидат в изолированный фрагмент. Порядок — порядок XML.
+    """
+    return [eid for eid in elems
+            if diagram.nodes[eid]['tag'] == 'intermediateCatchEvent'
+            and diagram.nodes[eid].get('link')]
+
+
+def link_fragment(diagram, root, elems):
+    """Фрагмент потока от корня root: обход по связям потока структуры.
+
+    Обход в ширину от ловящей ссылки: исходящие связи (`outgoing`),
+    граничные события элемента (`boundary_children`) и пара link-выброса
+    (выброс → его ловящая). Возвращает (ids, isolated):
+
+      * ids — элементы фрагмента (порядок обхода, все — из elems);
+      * isolated — фрагмент изолирован: ни одна связь потока не входит в
+        него извне (у корня-ловящей входящих связей нет) и ни одна не
+        выходит наружу: link-выброс фрагмента ловит ловящая из фрагмента,
+        граничное событие стоит на хозяине из фрагмента.
+    """
+    pairs = link_pairs(diagram, elems)
+    back = {c: t for t, c in pairs.items()}
+    inside = {root}
+    order = [root]
+    i = 0
+    while i < len(order):
+        e = order[i]
+        i += 1
+        tg = outgoing(diagram, e) + boundary_children(diagram, e, elems)
+        if e in pairs:
+            tg = tg + [pairs[e]]            # выброс → его ловящая
+        for t in tg:
+            if t not in inside:
+                inside.add(t)
+                order.append(t)
+    isolated = not incoming(diagram, root)
+    for e in order:
+        if e != root and any(s not in inside for s in incoming(diagram, e)):
+            isolated = False                # вход в фрагмент извне
+        if e != root and e in back and back[e] not in inside:
+            isolated = False                # ловит выброс снаружи
+        if e in pairs and pairs[e] not in inside:
+            isolated = False                # выброс ведёт наружу
+        host = diagram.nodes[e].get('attached')
+        if host and host not in inside:
+            isolated = False                # граничное без хозяина внутри
+    return order, isolated
+
+
+def shift_isolated_fragments(diagram, items, fds, boxes, arts=(), space=SPACE,
+                             labels_ok=None, attached=None):
+    """Шаг 9: финальный сдвиг изолированных фрагментов влево.
+
+    Корни — ловящие ссылки структуры (`link_catch_roots`): обход по связям
+    потока (`link_fragment`) даёт фрагмент; изолированный фрагмент
+    двигается целиком влево. Правила те же, что у полосы шага 8, только
+    «полоса» здесь — набор элементов фрагмента, а не столбец сетки:
+
+      * предел — видимые коллайдеры (`shift_limit`): зазор до соседнего
+        объекта не меньше SPACE, до края схемы — 0;
+      * максимальный сдвиг — `_max_valid`: геометрия корректна (`valid_geo`:
+        боксы, линии тока, габариты артефактов и их клиренс) и подписи
+        размещаются (`labels_ok`, только виды 'element' и 'flow' — подписи
+        элементов и линий тока).
+
+    Линии сообщений и ассоциаций фрагмента — не коллайдеры: они не
+    входят в проверку сдвига. После сдвига они уничтожаются и рисуются
+    заново по правилам шага 6 на новой геометрии (geometry_geo), подписи
+    ставятся заново по правилам шага 7 — поэтому правила отрисовки этих
+    линий и их подписей проверяются на каждой сдвинутой раскладке, а не
+    подстраиваются под сдвиг.
+
+    Фрагменты обходятся слева направо (по левому краю) — как столбцы шага
+    8: сдвиг левого освобождает место правому. Проход один, без
+    стабилизации: фрагменты изолированы, связей потока между ними нет.
+
+    Возвращает (boxes, log); log — [{'frag', 'ids', 'delta', 'why',
+    'boxes'}] (имя корня, элементы, сдвиг, причина отказа, боксы после).
+    """
+    boxes = {k: list(v) for k, v in boxes.items()}
+    log = []
+    elems = [it['id'] for it in items]
+    frags = []
+    for root in link_catch_roots(diagram, elems):
+        ids, isolated = link_fragment(diagram, root, elems)
+        if isolated:
+            frags.append((min(boxes[i][0] for i in ids), root, ids))
+    for _left, root, ids in sorted(frags):
+        lim = shift_limit(boxes, ids, 0, space)
+        if lim <= EPS:
+            continue
+        d, why = _max_valid(fds, boxes, ids, 0, lim, arts, space,
+                            labels_ok, attached)
+        if d <= EPS:
+            continue
+        boxes = _shift_boxes(boxes, ids, 0, -d)
+        log.append({'frag': root, 'ids': list(ids), 'delta': d,
+                    'why': why, 'boxes': boxes})
+    return boxes, log
+
+
+# ============================================================================
+# Конвейер раскладки: шаги 1–9 → геометрия финала
 # ============================================================================
 
 def content_bbox(geom):
@@ -3616,14 +3757,26 @@ def layout_structure(diagram, sp_id=None):
     places0 = geometry(state_f, diagram, grid, items)['places']
     arts = artifact_offsets(places0, boxes0)
     roles_of = {it['id']: it['role'] for it in items}
+    attached_of = {it['id']: it['attached'] for it in items
+                   if it.get('attached')}
+
+    def labels_ok(nb):
+        return _labels_placeable(diagram, items, fds, nb, places0, boxes0)
+
+    def labels_ok_frag(nb):
+        # шаг 9: линии сообщений и ассоциаций — не коллайдеры фрагмента
+        return _labels_placeable(diagram, items, fds, nb, places0, boxes0,
+                                 kinds=('element', 'flow'), lines=False)
+
     boxes_f, _log8 = compact(
         fds, boxes0, cols, rows, arts,
         roles=roles_of, lane_gap=LANE_GAP,
-        labels_ok=lambda nb: _labels_placeable(diagram, items, fds, nb,
-                                               places0, boxes0),
-        attached={it['id']: it['attached'] for it in items
-                  if it.get('attached')})
+        labels_ok=labels_ok, attached=attached_of)
     boxes_f = align_gaps(boxes_f, cols, rows)   # тесные зазоры — до SPACE
+    # шаг 9: финальный сдвиг изолированных фрагментов (ловящие ссылки)
+    boxes_f, _log9 = shift_isolated_fragments(
+        diagram, items, fds, boxes_f, arts, space=SPACE,
+        labels_ok=labels_ok_frag, attached=attached_of)
     # подписи шага 8 — с раздвижением: подпись не помещается — полоса
     # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
     geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0,
