@@ -10,9 +10,12 @@
   3) фрагмент сдвинут влево целиком (предел — коллайдеры шага 8);
   4) подсвечен событийный подпроцесс «Обработать отзыв заявления»
      (`Activity_22`) — он не сдвигается влево, а переносится в свободное
-     место своей дорожки в створе чужих элементов (после компакции
-     освободившейся колонки и пересчёта цели по якорю);
-  5) финал — после переноса.
+     место своей дорожки в створе чужих элементов;
+  5) подпроцесс выведен из своей колонки (перенос на предварительное место);
+  6) схема сдвинута целиком к стартовому событию (как после шага 8), цель
+     подпроцесса пересчитана по якорю — финал.
+Компакция освободившейся колонки на кадрах не разыгрывается — она уже
+показана шагом 8; здесь достаточно одного сдвига всей схемы.
 """
 import os
 import shutil
@@ -38,8 +41,6 @@ FW = 1200                       # ширина кадра GIF, px
 PNG_FW = 2400                   # ширина финального PNG (2x от кадра GIF), px
 MARGIN = 22.0                   # поля кадра, px
 START_HOLD, STEP_HOLD, END_HOLD = 1400, 900, 2800   # мс
-MID_HOLD = 320                  # кадр компакции колонки (плавное сужение)
-MAX_COMPACT = 14                # максимум кадров компакции (прореживание)
 
 GIF_NAME = 'step-09-isolated-fragments.gif'
 PNG_NAME = 'step-09-isolated-fragments.png'
@@ -155,17 +156,16 @@ def build_states(diagram):
     ev_box = frag_rect(boxes_s, plans[0]['ids'], PAD) if plans else None
     ev_mid = frag_rect(boxes_mid, plans[0]['ids'], PAD) \
         if boxes_mid is not None else None
+    ev_fin = frag_rect(boxes_final, plans[0]['ids'], PAD) if plans else None
     shots = [(boxes8, None, None, 'grid'),
              (boxes8, link_box, link_box, 'grid'),
              (boxes_s, None, None, 'grid'),
              (boxes_s, ev_box, ev_box, 'grid')]
-    if boxes_mid is not None:
+    if boxes_mid is not None:              # подпроцесс выведен из колонки
         shots.append((boxes_mid, ev_mid, ev_mid, 'geo'))
-        mids = [e['boxes'] for e in log8b]
-        for st in sample(mids, MAX_COMPACT):
-            shots.append((st, None, None, 'mid'))
-        shots.append((boxes_got, None, None, 'geo'))
-    shots.append((boxes_final, None, None, 'geo'))
+    # схема сдвинута целиком к стартовому событию (как после шага 8) +
+    # цель подпроцесса пересчитана по якорю
+    shots.append((boxes_final, ev_fin, ev_fin, 'geo'))
 
     geoms, strips, outlines, kinds = [], [], [], []
     for boxes, st, ol, kind in shots:
@@ -178,17 +178,6 @@ def build_states(diagram):
             'outlines': outlines, 'kinds': kinds,
             'log': {'shift': log9, 'plans': plans, 'event': log_ev,
                     'compact': log8b, 'mid': boxes_mid}}
-
-
-def sample(states, limit):
-    """Прореженная выборка состояний компакции (последнее — всегда)."""
-    if len(states) <= limit:
-        return list(states)
-    step = len(states) / float(limit)
-    out = [states[int(i * step)] for i in range(limit)]
-    if states[-1] is not out[-1]:
-        out[-1] = states[-1]
-    return out
 
 
 def probe(states):
@@ -206,10 +195,8 @@ def probe(states):
     for e in log['event']:
         print('  перенос %-12s dx=%.2f dy=%.2f -> (%.1f, %.1f)'
               % (e['frag'], e['dx'], e['dy'], e['to'][0], e['to'][1]))
-    print('компакция без фрагмента: сдвигов %d (в кадрах %d); кадров всего %d'
-          % (len(log['compact']),
-             sum(1 for k in states['kinds'] if k == 'mid'),
-             len(states['geoms'])))
+    print('компакция без фрагмента: сдвигов %d; кадров всего %d'
+          % (len(log['compact']), len(states['geoms'])))
     b0 = content_bbox(states['geoms'][0])
     bf = content_bbox(states['geoms'][-1])
     print('габарит содержимого: %.1f x %.1f -> %.1f x %.1f'
@@ -233,10 +220,7 @@ def main(probe_only=False):
         if ol is not None:
             svg = with_outline(svg, plan, ol, plan['k'])
         svgs.append(svg)
-    durations = [START_HOLD]
-    for kind in states['kinds'][1:-1]:
-        durations.append(MID_HOLD if kind == 'mid' else STEP_HOLD)
-    durations.append(END_HOLD)
+    durations = [START_HOLD] + [STEP_HOLD] * (len(svgs) - 2) + [END_HOLD]
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     imgs = prepare_frames(paths, crop=False)
