@@ -38,18 +38,36 @@ FW = 1200                       # ширина кадра GIF, px
 PNG_FW = 2400                   # ширина финального PNG (2x от кадра GIF), px
 MARGIN = 22.0                   # поля кадра, px
 START_HOLD, STEP_HOLD, END_HOLD = 1400, 900, 2800   # мс
+MID_HOLD = 320                  # кадр компакции колонки (плавное сужение)
+MAX_COMPACT = 14                # максимум кадров компакции (прореживание)
 
 GIF_NAME = 'step-09-isolated-fragments.gif'
 PNG_NAME = 'step-09-isolated-fragments.png'
 
 
-def frag_rect(boxes, ids):
-    """Габарит фрагмента (x, y, w, h) по его боксам."""
+def frag_rect(boxes, ids, pad=0.0):
+    """Габарит фрагмента (x, y, w, h) по его боксам (+ поле подсветки)."""
     x0 = min(boxes[i][0] for i in ids)
     y0 = min(boxes[i][1] for i in ids)
     x1 = max(boxes[i][0] + boxes[i][2] for i in ids)
     y1 = max(boxes[i][1] + boxes[i][3] for i in ids)
-    return (x0, y0, x1 - x0, y1 - y0)
+    return (x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad)
+
+
+def with_outline(svg, plan, rect, k):
+    """Рамка вокруг фрагмента поверх кадра (пунктир) — видно, что двигается.
+
+    Подсветка-заливка ложится под элементы, и у одиночного элемента
+    (событийный подпроцесс) её не видно — рамка поверх кадра показывает
+    фрагмент явно.
+    """
+    s, m = plan['scale'], plan['margin']
+    ox, oy = plan['x0'], plan['y0']
+    tag = ('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="none" '
+           'stroke="#111111" stroke-width="%.2f" stroke-dasharray="%.1f %.1f"/>'
+           % (m + (rect[0] - ox) * s, m + (rect[1] - oy) * s,
+              rect[2] * s, rect[3] * s, 1.1 * k, 5.0 * k, 3.5 * k))
+    return svg.replace('</svg>', tag + '</svg>')
 
 
 def union_bbox(geoms):
@@ -101,6 +119,7 @@ def build_states(diagram):
         diagram, items, fds, boxes_s, arts, roles, space=bands8.SPACE,
         labels_ok=labels_ok_frag, attached=attached)
     boxes_final, log_ev = boxes_s, []
+    boxes_mid, log8b, boxes_got = None, [], None
     cols_f, rows_f = cols, rows
     if plans:
         moved = set(i for p in plans for i in p['ids'])
@@ -114,11 +133,13 @@ def build_states(diagram):
             plans, boxes_s, fds, arts, roles, space=bands8.SPACE,
             labels_ok=labels_ok_frag, attached=attached)
         if len(log_pre) == len(plans):     # фрагменты выведены — компакция
-            got, _log8b = bands8.compact(
+            boxes_mid = boxes_tmp
+            got, log8b = bands8.compact(
                 fds, boxes_tmp, cols_f, rows_f, arts, roles=roles,
                 lane_gap=bands8.LANE_GAP, labels_ok=labels_ok,
                 attached=attached)
             got = bands8.align_gaps(got, cols_f, rows_f)
+            boxes_got = got
             got2, log_ev = model.apply_event_places(
                 plans, got, fds, arts, roles, space=bands8.SPACE,
                 labels_ok=labels_ok_frag, attached=attached)
@@ -128,14 +149,46 @@ def build_states(diagram):
         return bands8.geometry(diagram, items, fds, boxes, places0, boxes0,
                                c, r)
 
-    geom8 = geo(boxes8)
-    geom_s = geo(boxes_s)
-    geom_f = geo(boxes_final, cols_f, rows_f)
-    link_strip = frag_rect(boxes8, log9[0]['ids']) if log9 else None
-    ev_strip = frag_rect(boxes_s, plans[0]['ids']) if plans else None
-    return {'items': items, 'geoms': [geom8, geom8, geom_s, geom_s, geom_f],
-            'strips': [None, link_strip, None, ev_strip, None],
-            'log': {'shift': log9, 'plans': plans, 'event': log_ev}}
+    # кадры: (боксы, подсветка-заливка, пунктирная рамка фрагмента)
+    PAD = 10.0
+    link_box = frag_rect(boxes8, log9[0]['ids'], PAD) if log9 else None
+    ev_box = frag_rect(boxes_s, plans[0]['ids'], PAD) if plans else None
+    ev_mid = frag_rect(boxes_mid, plans[0]['ids'], PAD) \
+        if boxes_mid is not None else None
+    shots = [(boxes8, None, None, 'grid'),
+             (boxes8, link_box, link_box, 'grid'),
+             (boxes_s, None, None, 'grid'),
+             (boxes_s, ev_box, ev_box, 'grid')]
+    if boxes_mid is not None:
+        shots.append((boxes_mid, ev_mid, ev_mid, 'geo'))
+        mids = [e['boxes'] for e in log8b]
+        for st in sample(mids, MAX_COMPACT):
+            shots.append((st, None, None, 'mid'))
+        shots.append((boxes_got, None, None, 'geo'))
+    shots.append((boxes_final, None, None, 'geo'))
+
+    geoms, strips, outlines, kinds = [], [], [], []
+    for boxes, st, ol, kind in shots:
+        geoms.append(geo(boxes, cols_f, rows_f) if kind != 'grid'
+                     else geo(boxes))
+        strips.append(st)
+        outlines.append(ol)
+        kinds.append(kind)
+    return {'items': items, 'geoms': geoms, 'strips': strips,
+            'outlines': outlines, 'kinds': kinds,
+            'log': {'shift': log9, 'plans': plans, 'event': log_ev,
+                    'compact': log8b, 'mid': boxes_mid}}
+
+
+def sample(states, limit):
+    """Прореженная выборка состояний компакции (последнее — всегда)."""
+    if len(states) <= limit:
+        return list(states)
+    step = len(states) / float(limit)
+    out = [states[int(i * step)] for i in range(limit)]
+    if states[-1] is not out[-1]:
+        out[-1] = states[-1]
+    return out
 
 
 def probe(states):
@@ -153,6 +206,10 @@ def probe(states):
     for e in log['event']:
         print('  перенос %-12s dx=%.2f dy=%.2f -> (%.1f, %.1f)'
               % (e['frag'], e['dx'], e['dy'], e['to'][0], e['to'][1]))
+    print('компакция без фрагмента: сдвигов %d (в кадрах %d); кадров всего %d'
+          % (len(log['compact']),
+             sum(1 for k in states['kinds'] if k == 'mid'),
+             len(states['geoms'])))
     b0 = content_bbox(states['geoms'][0])
     bf = content_bbox(states['geoms'][-1])
     print('габарит содержимого: %.1f x %.1f -> %.1f x %.1f'
@@ -169,9 +226,17 @@ def main(probe_only=False):
     plan = make_plan(bbox)
     b0 = content_bbox(states['geoms'][0])
     frame0 = (b0[0], b0[1], b0[2] - b0[0], b0[3] - b0[1])
-    svgs = [svg_frame(g, plan, states['items'], frame=frame0, strip=st)
-            for g, st in zip(states['geoms'], states['strips'])]
-    durations = [START_HOLD] + [STEP_HOLD] * (len(svgs) - 2) + [END_HOLD]
+    svgs = []
+    for g, st, ol in zip(states['geoms'], states['strips'],
+                         states['outlines']):
+        svg = svg_frame(g, plan, states['items'], frame=frame0, strip=st)
+        if ol is not None:
+            svg = with_outline(svg, plan, ol, plan['k'])
+        svgs.append(svg)
+    durations = [START_HOLD]
+    for kind in states['kinds'][1:-1]:
+        durations.append(MID_HOLD if kind == 'mid' else STEP_HOLD)
+    durations.append(END_HOLD)
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     imgs = prepare_frames(paths, crop=False)
