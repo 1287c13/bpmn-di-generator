@@ -3749,9 +3749,69 @@ def _frag_free(boxes, ids, arts, space):
     return True
 
 
-def move_event_fragments(diagram, items, fds, boxes, arts, roles,
-                         space=SPACE, labels_ok=None, attached=None):
-    """Шаг 9 (событийные подпроцессы): перенос фрагмента в створ чужих.
+def _resolve_place(cand, boxes, arts, roles, space):
+    """Координаты (x, y) кандидата событийного фрагмента по его якорям.
+
+    Якорь x — ('right', id): правый край чужого бокса плюс space;
+    ('left', id): левый край минус space и ширина фрагмента. Якорь y —
+    None (своё y фрагмента), ('below', id): низ чужого бокса плюс space;
+    ('above', id): верх минус space и высота фрагмента; ('band', None):
+    верх полосы своей роли. Координаты считаются по переданным `boxes` —
+    на скомпактированной геометрии цель переезжает вместе со своим якорем.
+    """
+    w, h = cand['w'], cand['h']
+    side, ref = cand['x_anchor']
+    b = boxes[ref]
+    x = b[0] + b[2] + space if side == 'right' else b[0] - space - w
+    ya = cand['y_anchor']
+    if ya is None:
+        y = cand['y0']                     # своё y фрагмента
+    elif ya[0] == 'below':
+        b = boxes[ya[1]]
+        y = b[1] + b[3] + space
+    elif ya[0] == 'above':
+        b = boxes[ya[1]]
+        y = b[1] - space - h
+    else:                                  # верх полосы своей роли
+        y = _role_band(boxes, arts, roles, cand['role'])[0]
+    return x, y
+
+
+def _place_ok(cand, boxes, x, y, fds, arts, roles, space, labels_ok,
+              attached):
+    """Место фрагмента в (x, y) корректно: полоса роли, створ, зазор,
+    геометрия и подписи."""
+    fx0, fy0, fx1, fy1 = _frag_rects(boxes, cand['ids'])
+    w, h = cand['w'], cand['h']
+    role, ids = cand['role'], cand['ids']
+    top, bottom = _role_band(boxes, arts, roles, role)
+    if y < top - EPS or y + h > bottom + EPS:
+        return False
+    ox0, oy0, ox1, oy1 = cand.get('orig', (fx0, fy0, fx1, fy1))
+    if not (x >= ox1 + EPS or x + w <= ox0 - EPS):
+        return False
+    others = [e for e in boxes if e not in ids]
+    if not any(roles.get(e) != role and boxes[e][0] < x + w
+               and x < boxes[e][0] + boxes[e][2] for e in others):
+        return False
+    nb = {k: list(v) for k, v in boxes.items()}
+    for i in ids:
+        nb[i][0] += x - fx0
+        nb[i][1] += y - fy0
+    if not _frag_free(nb, ids, arts, space):
+        return False
+    if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
+                 space, attached) is not None:
+        return False
+    if labels_ok is not None and not labels_ok(nb):
+        return False
+    return True
+
+
+
+def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
+                      labels_ok=None, attached=None):
+    """Шаг 9 (событийные подпроцессы): поиск места — кандидата переноса.
 
     Событийный подпроцесс — тоже изолированный фрагмент (от корня —
     `event_subprocess_roots`, обход и изолированность — `link_fragment`),
@@ -3764,32 +3824,25 @@ def move_event_fragments(diagram, items, fds, boxes, arts, roles,
     Кандидаты — от краёв чужих боксов: x — правый край чужого бокса плюс
     space (и левый минус space и ширина фрагмента), y — край чужого бокса
     плюс-минус space и высота фрагмента, плюс верх полосы своей роли.
-    **По вертикали первым идёт текущее положение фрагмента**: если он
-    помещается просто сдвигом по X — переносится только по X (схема
-    ровнее); другие y в полосе роли — лишь если по X места не нашлось.
-    Перебор — по y (текущее → остальные по возрастанию), внутри y — по x
-    возрастанию. Требования к кандидату:
+    **По вертикали первым идёт текущее положение фрагмента**: поместился
+    сдвигом по X — переносится только по X (схема ровнее); другие y полосы
+    роли — лишь если по X места не нашлось. Перебор — по y, внутри y — по
+    x возрастанию; требования к кандидату — `_place_ok` (полоса роли;
+    x-диапазон вне своего прежнего; створ чужих элементов; зазор space до
+    чужих боксов и габаритов артефактов; `valid_geo`; `labels_ok`).
 
-      * y — внутри полосы своей роли (диапазон содержимого дорожки):
-        высота дорожки не меняется;
-      * x-диапазон места не пересекает текущий x-диапазон фрагмента —
-        иначе он остался бы в своей колонке (её и надо освободить, чтобы
-        компакция её сжала);
-      * створ: x-диапазон места пересекает x-диапазон элемента другой роли;
-      * до чужих боксов и габаритов артефактов — не ближе `space`
-        (`_frag_free`), `valid_geo` (линии тока не подходят ближе `space`)
-        и `labels_ok` (подписи размещаются).
+    Сам перенос здесь **не делается**: возвращается план — корень,
+    элементы, размеры, якоря края (x: чей бокс и с какой стороны; y: своё
+    положение фрагмента / край чужого бокса / верх полосы). По плану
+    `layout_structure` пересчитывает полосы без фрагмента и запускает
+    компакцию шага 8, а затем `apply_event_places` переносит фрагмент в
+    цель, пересчитанную по якорям уже на скомпактированной геометрии.
+    Места нет — фрагмента в планах нет, он остаётся как есть.
 
-    Первый подходящий кандидат — перенос; нет места — фрагмент остаётся
-    как есть. После переноса полосы структуры пересчитываются без
-    перенесённых элементов и компакция повторяется (layout_structure) —
-    освободившаяся колонка сжимается по правилам шага 8.
-
-    Возвращает (boxes, log); log — [{'kind': 'event', 'frag', 'ids', 'dx',
-    'dy', 'to', 'boxes'}].
+    Возвращает [{'frag', 'ids', 'w', 'h', 'role', 'y0', 'x', 'y',
+    'x_anchor', 'y_anchor'}] — по элементу на корень.
     """
-    boxes = {k: list(v) for k, v in boxes.items()}
-    log = []
+    plans = []
     elems = [it['id'] for it in items]
     for root in event_subprocess_roots(diagram, elems):
         ids, isolated = link_fragment(diagram, root, elems)
@@ -3803,44 +3856,69 @@ def move_event_fragments(diagram, items, fds, boxes, arts, roles,
         xs, ys = set(), set()
         for e in others:
             b = boxes[e]
-            xs.add(b[0] + b[2] + space)        # справа от чужого бокса
-            xs.add(b[0] - space - w)           # слева от него
-            ys.add(b[1] + b[3] + space)        # ниже
-            ys.add(b[1] - space - h)           # выше
-        ys.add(top)
-        xs = sorted(x for x in xs if x >= fx1 + EPS or x + w <= fx0 - EPS)
-        # по вертикали — сначала текущее положение фрагмента: сдвиг только
-        # по X (схема ровнее); другие y в полосе роли — лишь если там места нет
-        ys_rest = sorted(y for y in ys if y >= top - EPS
-                         and y + h <= bottom + EPS and abs(y - fy0) > EPS)
-        ys = ([fy0] if fy0 >= top - EPS and fy0 + h <= bottom + EPS
-              else []) + ys_rest
-        xs = [x for x in xs
-              if any(roles.get(e) != role and boxes[e][0] < x + w
-                     and x < boxes[e][0] + boxes[e][2] for e in others)]
-        moved = False
-        for y in ys:                           # створ чужих элементов — в xs
-            for x in xs:
-                nb = {k: list(v) for k, v in boxes.items()}
-                for i in ids:                  # перенос целиком
-                    nb[i][0] += x - fx0
-                    nb[i][1] += y - fy0
-                if not _frag_free(nb, ids, arts, space):
-                    continue
-                why = valid_geo(fds, nb, derive_geo(fds, nb),
-                                art_rects(arts, nb), space, attached)
-                if why is not None:
-                    continue
-                if labels_ok is not None and not labels_ok(nb):
-                    continue
-                boxes = nb
-                log.append({'kind': 'event', 'frag': root,
-                            'ids': list(ids), 'dx': x - fx0,
-                            'dy': y - fy0, 'to': (x, y), 'boxes': boxes})
-                moved = True
+            xs.add((b[0] + b[2] + space, ('right', e)))   # справа от бокса
+            xs.add((b[0] - space - w, ('left', e)))       # слева от него
+            ys.add((b[1] + b[3] + space, ('below', e)))   # ниже
+            ys.add((b[1] - space - h, ('above', e)))      # выше
+        ys.add((top, ('band', None)))
+        # створ чужих элементов и вне своего прежнего x-диапазона
+        xs = [(x, a) for x, a in sorted(xs)
+              if (x >= fx1 + EPS or x + w <= fx0 - EPS)
+              and any(roles.get(e) != role and boxes[e][0] < x + w
+                      and x < boxes[e][0] + boxes[e][2] for e in others)]
+        # по вертикали — сначала текущее положение фрагмента (только X)
+        ys_rest = sorted((y, a) for y, a in ys
+                         if y >= top - EPS and y + h <= bottom + EPS
+                         and abs(y - fy0) > EPS)
+        ys = [(fy0, None)] + ys_rest
+        chosen = None
+        for y, ya in ys:
+            for x, xa in xs:
+                cand = {'frag': root, 'ids': list(ids), 'w': w, 'h': h,
+                        'role': role, 'y0': fy0, 'x': x, 'y': y,
+                        'orig': (fx0, fy0, fx1, fy1),
+                        'x_anchor': xa, 'y_anchor': ya}
+                if _place_ok(cand, boxes, x, y, fds, arts, roles, space,
+                             labels_ok, attached):
+                    chosen = cand
+                    break
+            if chosen is not None:
                 break
-            if moved:
-                break
+        if chosen is not None:
+            plans.append(chosen)
+    return plans
+
+
+def apply_event_places(plans, boxes, fds, arts, roles, space=SPACE,
+                       labels_ok=None, attached=None):
+    """Шаг 9: перенос событийных фрагментов в цель (по планам) — на той
+    геометрии, что получилась после компакции.
+
+    Цель пересчитывается по якорям плана (`_resolve_place`): край чужого
+    бокса, от которого отсчитывалось место, переехал вместе с полосами —
+    вместе с ним переезжает и цель. Место проверяется заново
+    (`_place_ok`); не прошло — фрагмент остаётся на месте (вызывающий
+    видит это по log и откатывает компакцию целиком).
+
+    Возвращает (boxes, log); log — [{'kind': 'event', 'frag', 'ids', 'dx',
+    'dy', 'to', 'boxes'}].
+    """
+    boxes = {k: list(v) for k, v in boxes.items()}
+    log = []
+    for cand in plans:
+        x, y = _resolve_place(cand, boxes, arts, roles, space)
+        if not _place_ok(cand, boxes, x, y, fds, arts, roles, space,
+                         labels_ok, attached):
+            continue
+        fx0, fy0, fx1, fy1 = _frag_rects(boxes, cand['ids'])
+        nb = {k: list(v) for k, v in boxes.items()}
+        for i in cand['ids']:              # перенос целиком
+            nb[i][0] += x - fx0
+            nb[i][1] += y - fy0
+        boxes = nb
+        log.append({'kind': 'event', 'frag': cand['frag'],
+                    'ids': list(cand['ids']), 'dx': x - fx0, 'dy': y - fy0,
+                    'to': (x, y), 'boxes': boxes})
     return boxes, log
 
 
@@ -3943,27 +4021,37 @@ def layout_structure(diagram, sp_id=None):
     boxes_f, _log9 = shift_isolated_fragments(
         diagram, items, fds, boxes_f, arts, space=SPACE,
         labels_ok=labels_ok_frag, attached=attached_of)
-    # шаг 9: событийные подпроцессы — в свободное место своей дорожки
-    # (створ чужих элементов), затем компакция повторяется без них
-    boxes_f, log9e = move_event_fragments(
+    # шаг 9: событийные подпроцессы — сначала ищем место (кандидата) по
+    # текущей геометрии; затем фрагменты выводятся из своих полос (в
+    # найденное место) и компакция сжимает освободившуюся колонку; после
+    # неё цель пересчитывается по якорям уже на скомпактированной геометрии
+    plans = find_event_places(
         diagram, items, fds, boxes_f, arts, roles_of, space=SPACE,
         labels_ok=labels_ok_frag, attached=attached_of)
     cols_f, rows_f = cols, rows
-    moved = set()
-    for e in log9e:
-        moved.update(e['ids'])
-    if moved:                      # полосы — без перенесённых фрагментов
+    if plans:
+        moved = set(i for p in plans for i in p['ids'])
         cols_f = {k: [i for i in v if i not in moved]
                   for k, v in cols.items()}
         rows_f = {k: [i for i in v if i not in moved]
                   for k, v in rows.items()}
         cols_f = {k: v for k, v in cols_f.items() if v}
         rows_f = {k: v for k, v in rows_f.items() if v}
-        boxes_f, _log8b = compact(
-            fds, boxes_f, cols_f, rows_f, arts,
-            roles=roles_of, lane_gap=LANE_GAP,
-            labels_ok=labels_ok, attached=attached_of)
-        boxes_f = align_gaps(boxes_f, cols_f, rows_f)
+        boxes_tmp, log_pre = apply_event_places(
+            plans, boxes_f, fds, arts, roles_of, space=SPACE,
+            labels_ok=labels_ok_frag, attached=attached_of)
+        if len(log_pre) == len(plans):     # фрагменты выведены — компакция
+            got, _log8b = compact(
+                fds, boxes_tmp, cols_f, rows_f, arts,
+                roles=roles_of, lane_gap=LANE_GAP,
+                labels_ok=labels_ok, attached=attached_of)
+            got = align_gaps(got, cols_f, rows_f)
+            got2, log9e = apply_event_places(   # цель — по якорям на новой
+                plans, got, fds, arts, roles_of, space=SPACE,   # геометрии
+                labels_ok=labels_ok_frag, attached=attached_of)
+            boxes_f = got2 if len(log9e) == len(plans) else got
+        else:                              # не вышло — ни компакции, ни переноса
+            cols_f, rows_f = cols, rows
     # подписи шага 8 — с раздвижением: подпись не помещается — полоса
     # расширяется до подписи, полосы правее/ниже сдвигаются (как рост 7)
     geom = geometry_geo(diagram, items, fds, boxes_f, places0, boxes0,
