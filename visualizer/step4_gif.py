@@ -30,8 +30,8 @@ from step3_gif import artifact_svg, element_svg
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 WORK = Path(tempfile.gettempdir()) / 'bpmn-layout-viz' / 'step4'
 FRAMES = WORK / 'frames'
 
@@ -247,7 +247,7 @@ def build_flows(diagram, grid, items):
 
 
 def main(probe_only=False):
-    diagram = Diagram(path=EX1)
+    diagram = Diagram(path=EX2)
     grid, items = grid3.build_network(diagram)
     seq_flows = build_flows(diagram, grid, items)
     plan = make_plan(grid, items, seq_flows)

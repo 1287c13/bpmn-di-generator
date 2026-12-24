@@ -23,8 +23,8 @@ from bmlab.model import Diagram
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 WORK = Path(tempfile.gettempdir()) / 'bpmn-layout-viz' / 'step3'
 FRAMES = WORK / 'frames'
 
@@ -48,148 +48,9 @@ GIF_NAME = 'step-03-grid-placement.gif'
 PNG_NAME = 'step-03-grid-placement.png'
 
 
-def shape_svg(tag, x, y, w, h, k=1.0):
-    """Форма элемента в кадре (ч/б): контур по типу BPMN, заливка белая.
-
-    k — масштаб штрихов (1.0 — кадр GIF; 2.0 — увеличенный финальный PNG).
-    """
-    cx, cy = x + w / 2, y + h / 2
-    elem_sw = ELEM_SW * k
-    if tag in ('startEvent', 'endEvent'):
-        sw = (2.5 if tag == 'endEvent' else ELEM_SW) * k
-        return ('<circle cx="%.2f" cy="%.2f" r="%.2f" fill="#FFFFFF" '
-                'stroke="%s" stroke-width="%.2f"/>'
-                % (cx, cy, min(w, h) / 2, INK, sw))
-    if 'Gateway' in tag:
-        pts = '%.2f,%.2f %.2f,%.2f %.2f,%.2f %.2f,%.2f' % (
-            cx, y, x + w, cy, cx, y + h, x, cy)
-        out = ['<polygon points="%s" fill="#FFFFFF" stroke="%s" '
-               'stroke-width="%.2f"/>' % (pts, INK, elem_sw)]
-        if 'exclusive' in tag:
-            q = 0.27 * min(w, h)
-            out.append('<path d="M%.2f %.2fL%.2f %.2fM%.2f %.2fL%.2f %.2f" '
-                       'fill="none" stroke="%s" stroke-width="%.2f"/>'
-                       % (cx - q, cy - q, cx + q, cy + q,
-                          cx - q, cy + q, cx + q, cy - q, INK, elem_sw * 0.9))
-        return ''.join(out)
-    rx = min(6.0, 0.16 * min(w, h))
-    out = ['<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" '
-           'fill="#FFFFFF" stroke="%s" stroke-width="%.2f"/>'
-           % (x, y, w, h, rx, INK, elem_sw)]
-    if tag == 'subProcess':
-        m = max(7.0, min(13.0, 0.12 * h)) * k   # маркер «+» внизу по центру
-        bx, by = cx - m / 2, y + h - m - 1.5 * k
-        out.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
-                   'fill="#FFFFFF" stroke="%s" stroke-width="%.2f"/>'
-                   % (bx, by, m, m, INK, 0.9 * k))
-        out.append('<path d="M%.2f %.2fH%.2fM%.2f %.2fV%.2f" fill="none" '
-                   'stroke="%s" stroke-width="%.2f"/>'
-                   % (bx + 2.2 * k, by + m / 2, bx + m - 2.2 * k,
-                      bx + m / 2, by + 2.2 * k, by + m - 2.2 * k, INK,
-                      0.9 * k))
-    return ''.join(out)
-
-
-def element_svg(it, cx, cy, s, k=1.0):
-    """Элемент (форма; внешняя подпись в габарит не входит — её ставит шаг 7)
-    по центру (cx, cy). k — масштаб штрихов/шрифтов.
-
-    Подпись из DI (it['label']) рисуется, если задана; с шага 3 габарит =
-    форма, поэтому label у элементов теперь None.
-    """
-    fx = cx - it['w'] * s / 2
-    fy = cy - it['h'] * s / 2
-    sh = it['shape']
-    parts = [shape_svg(it['tag'], fx + sh['dx'] * s, fy + sh['dy'] * s,
-                       sh['w'] * s, sh['h'] * s, k)]
-    lb = it.get('label')
-    if lb:
-        lx, ly = fx + lb['dx'] * s, fy + lb['dy'] * s
-        lw, lh = lb['w'] * s, lb['h'] * s
-        fs = max(lh * 0.80, LABEL_MIN_FONT * k)   # в кадре — читаемо, не пыль
-        parts.append(
-            '<text x="%.2f" y="%.2f" font-family="Segoe UI, Arial, '
-            'sans-serif" font-size="%.2f" fill="%s" text-anchor="middle" '
-            'dominant-baseline="central">%s</text>'
-            % (lx + lw / 2, ly + lh / 2, fs, INK, escape(lb['text'])))
-    return ''.join(parts)
-
-
-def wrap_text(text, max_w, char_w):
-    """Перенос текста по словам под ширину max_w (оценка ширины символа)."""
-    lines, cur = [], ''
-    for word in text.split():
-        trial = (cur + ' ' + word).strip()
-        if cur and len(trial) * char_w > max_w:
-            lines.append(cur)
-            cur = word
-        else:
-            cur = trial
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def fit_text(text, box_w, box_h, max_font=7.0, min_font=3.0):
-    """Подобрать кегль и переносы, чтобы текст влез в бокс."""
-    font = max_font
-    while True:
-        lines = wrap_text(text, box_w, 0.56 * font)
-        if font <= min_font or len(lines) * font * 1.16 <= box_h:
-            return font, lines
-        font -= 0.25
-
-
-def text_block(lines, font, x, y, box_h, anchor='start'):
-    """Строки текста, отцентрованные по вертикали в боксе."""
-    lead = font * 1.16
-    ty = y + (box_h - len(lines) * lead) / 2.0 + font * 0.88
-    return ''.join(
-        '<text x="%.2f" y="%.2f" font-family="Segoe UI, Arial, sans-serif" '
-        'font-size="%.2f" fill="%s" text-anchor="%s">%s</text>'
-        % (x, ty + i * lead, font, INK, anchor, escape(line))
-        for i, line in enumerate(lines))
-
-
-def artifact_svg(art, fx, fy, s, k=1.0):
-    """Артефакт в кадре (ч/б): сноска (скобка + текст) или объект данных.
-
-    fx, fy — левый верхний угол габарита артефакта (в кольце резерва
-    артефактов ячейки); габарит включает собственную подпись артефакта.
-    k — масштаб штрихов (1.0 — GIF, 2.0 — увеличенный финальный PNG).
-    """
-    sh = art['shape']
-    sx, sy = fx + sh['dx'] * s, fy + sh['dy'] * s
-    sw, shh = sh['w'] * s, sh['h'] * s
-    elem_sw = ELEM_SW * k
-    if art['tag'] == 'textAnnotation':
-        # сноска: скобка «[» (открыта вправо), внутри — текст сноски
-        out = ['<path d="M%.2f %.2fH%.2fV%.2fH%.2f" fill="none" stroke="%s" '
-               'stroke-width="%.2f"/>'
-               % (sx + sw, sy, sx, sy + shh, sx + sw, INK, elem_sw)]
-        text = (art.get('text') or '').strip()
-        if text:
-            font, lines = fit_text(text, max(1.0, sw - 5.0 * k),
-                                   max(1.0, shh - 3.0 * k))
-            out.append(text_block(lines, font, sx + 2.5 * k, sy, shh))
-        return ''.join(out)
-    # объект данных: «документ» с загнутым углом + подпись под ним
-    fold = 0.30 * min(sw, shh)
-    out = ['<path d="M%.2f %.2fH%.2fL%.2f %.2fV%.2fH%.2fZ" fill="#FFFFFF" '
-           'stroke="%s" stroke-width="%.2f" stroke-linejoin="round"/>'
-           % (sx, sy, sx + sw - fold, sx + sw, sy + fold, sy + shh, sx,
-              INK, elem_sw),
-           '<path d="M%.2f %.2fV%.2fH%.2f" fill="none" stroke="%s" '
-           'stroke-width="%.2f"/>'
-           % (sx + sw - fold, sy, sy + fold, sx + sw, INK, elem_sw * 0.85)]
-    lb = art.get('label')
-    if lb and lb.get('text'):
-        lx, ly = fx + lb['dx'] * s, fy + lb['dy'] * s
-        lw, lh = lb['w'] * s, lb['h'] * s
-        font, lines = fit_text(lb['text'], max(1.0, lw), max(1.0, lh))
-        out.append(text_block(lines, font, lx + lw / 2.0, ly, lh,
-                              anchor='middle'))
-    return ''.join(out)
+from bmlab.draw import (  # noqa: F401  (имена нужны и шагам 4–8)
+    artifact_svg, element_svg, fit_text, shape_svg, text_block, wrap_text,
+)
 
 
 def make_plan(grid, items, width=FW, margin=MARGIN):
@@ -249,10 +110,27 @@ def svg_frame(state, plan):
     parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
                  'fill="none" stroke="%s" stroke-width="%.2f"/>'
                  % (X(0), Y(0), W * s, H * s, INK, BORDER_SW * k))
+    placed_by_id = {it['id']: it for it in state['placed']}
+
+    def box_of(it):
+        """Габарит элемента в сетке: центр — центр его слота (ячейки)."""
+        ci, ri = plan['slots'][it['id']]
+        x0, x1 = xs[ci], xs[ci + 1]
+        y0, y1 = ys[ri], ys[ri + 1]
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        return (cx - it['w'] / 2.0, cy - it['h'] / 2.0, it['w'], it['h'])
+
     for it in state['placed']:
         ci, ri = plan['slots'][it['id']]
         x0, x1 = xs[ci], xs[ci + 1]
         y0, y1 = ys[ri], ys[ri + 1]
+        host = placed_by_id.get(it.get('attached')) if it.get('attached') \
+            else None
+        if host is not None:                  # граничное — на границе хозяина
+            bx = grid3.attach_box(box_of(host), it['w'], it['h'])
+            parts.append(element_svg(it, X(bx[0] + bx[2] / 2.0),
+                                     Y(bx[1] + bx[3] / 2.0), s, k))
+            continue
         parts.append(element_svg(it, X((x0 + x1) / 2), Y((y0 + y1) / 2), s, k))
         # артефакты элемента — в кольце резерва артефактов его ячейки
         for place in grid3.artifact_rects(it, x0, y0, x1 - x0, y1 - y0):
@@ -351,7 +229,7 @@ def probe(grid, items, plan):
 
 
 def main(probe_only=False):
-    diagram = Diagram(path=EX1)
+    diagram = Diagram(path=EX2)
     grid, items = grid3.build_network(diagram)
     plan = make_plan(grid, items)
     if probe_only:

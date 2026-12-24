@@ -37,8 +37,8 @@ from step6_gif import assoc_svg
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 WORK = Path(tempfile.gettempdir()) / 'bpmn-layout-viz' / 'step7'
 FRAMES = WORK / 'frames'
 
@@ -275,7 +275,7 @@ def probe(labels, llog, state_c, state_f):
 
 
 def main(probe_only=False):
-    diagram = Diagram(path=EX1)
+    diagram = Diagram(path=EX2)
     grid, items = grid3.build_network(diagram)
     widths, heights = list(grid.widths), list(grid.heights)
     for item in grid3.placement_order(items):

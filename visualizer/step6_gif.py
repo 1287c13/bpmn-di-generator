@@ -1,12 +1,12 @@
-"""Шаг 6: линии сообщений (message flow) и ассоциаций (association) — GIF на examples/1.
+"""Шаг 6: потоки сообщений и ассоциации — GIF на examples/2.
 
-Финал раскладки шага 5 (после сжатия): сетка двух тонов, элементы с
-артефактами, линии тока (sequence flow, пересчитаны по финалу). Поверх —
-линии шага: сообщения (пунктир; порты — створы резерва линий, маршрут по
-коридорам, правила — bmlab/msg6.py) и ассоциации (точки, прямая к
-артефакту). Кадры: старт (без линий шага), затем линии появляются по одной —
-сначала сообщения, затем ассоциации (порядок XML); финальный кадр — отдельным
-PNG в 2x разрешении.
+Кадр — схема целиком (пулы и «чёрный ящик»): рамки пулов и дорожек, элементы
+(контейнеры — с внутренностями), артефакты, линии тока шага 4. Поверх — линии
+шага: сообщения (пунктир; створы резерва линий, коридор, развод наложений;
+внутри процесса и межпроцессные — вплоть до потока на пул и «чёрный ящик») и
+ассоциации (точки: к артефакту и «элемент ↔ элемент», в т.ч. с концом внутри
+подпроцесса). Кадры: старт (без линий шага), затем линии появляются по одной —
+сначала сообщения, затем ассоциации; финальный кадр — отдельным PNG в 2x.
 """
 import os
 import shutil
@@ -16,20 +16,16 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from bmlab import compress5, grid3, msg6
-from bmlab.arrows4 import (VISUAL_INDENT, resolve_artifacts,
-                           route_sequence_flows)
+from bmlab import model
 from bmlab.gifs import prepare_frames, save_gif
 from bmlab.model import Diagram
 from step3_gif import artifact_svg, element_svg
 from step4_gif import flow_svg
-from step5_gif import (BORDER_SW, INK, NETWORK, NETWORK_SW, SUBNET, SUBNET_SW,
-                       make_plan)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 WORK = Path(tempfile.gettempdir()) / 'bpmn-layout-viz' / 'step6'
 FRAMES = WORK / 'frames'
 
@@ -39,6 +35,11 @@ MARGIN = 22.0                   # поля кадра, px
 DPR = 2                         # рендер в 2x и уменьшение (сглаживание)
 START_HOLD, STEP_HOLD, END_HOLD = 1500, 700, 2400   # мс
 
+INK = '#111111'
+POOL_INK = '#3E3E3E'            # рамка пула
+LANE_INK = '#8C8C8C'            # границы дорожек
+POOL_SW = 1.0
+LANE_SW = 0.5
 ASSOC_SW = 0.9                  # штрих линии ассоциации
 ASSOC_DASH = (2.0, 3.4)         # точки ассоциации
 
@@ -54,92 +55,146 @@ def assoc_svg(wps, X, Y, s, k):
             % (d, INK, ASSOC_SW * k, ASSOC_DASH[0] * k, ASSOC_DASH[1] * k))
 
 
-def svg_frame(geom, plan, items, msg_flows, n_msg, assoc_lines, n_assoc):
-    """SVG-кадр: сетка двух тонов, элементы с артефактами, линии тока,
-    видимые линии сообщений (n_msg) и ассоциаций (n_assoc)."""
-    s, fw = plan['scale'], plan['fw']
-    fh, k = plan['fh'], plan['k']
-    n = plan['n_branches']
-    xs = grid3.offsets(geom['widths'])
-    ys = grid3.offsets(geom['heights'])
-    W, H = xs[-1], ys[-1]
-    ox = (fw - W * s) / 2
-    oy = (fh - H * s) / 2
+def shift(wps, ox, oy):
+    return [(p[0] + ox, p[1] + oy) for p in wps]
+
+
+def collect(diagram):
+    """Блоки схемы + все линии шага 6 (в координатах схемы).
+
+    Возвращает {'blocks', 'msgs', 'assocs', 'bbox'}: blocks — как у
+    `scheme_blocks` (процессы с ox/oy и рамками пулов/дорожек, «чёрные
+    ящики»); msgs — все потоки сообщений (внутри процессов, затем
+    межпроцессные); assocs — все ассоциации процессов; bbox — габарит схемы.
+    """
+    blocks = model.scheme_blocks(diagram)
+    msgs, assocs = [], []
+    xs0 = ys0 = 1e18
+    xs1 = ys1 = -1e18
+    for b in blocks:
+        if b['kind'] != 'process':
+            continue
+        ox, oy = b['ox'], b['oy']
+        geom = b['layout']['geom']
+        for f in geom['msg_flows']:
+            msgs.append({'id': f['id'], 'kind': 'message',
+                         'waypoints': shift(f['waypoints'], ox, oy),
+                         'name': f.get('name', ''), 'label': (0, 0)})
+        for a in geom['assoc']:
+            assocs.append({'id': a['id'],
+                           'waypoints': shift(a['waypoints'], ox, oy)})
+        for eid, box in geom['boxes'].items():
+            xs0, ys0 = min(xs0, box[0] + ox), min(ys0, box[1] + oy)
+            xs1 = max(xs1, box[0] + box[2] + ox)
+            ys1 = max(ys1, box[1] + box[3] + oy)
+        for r in b.get('shapes', {}).values():
+            xs0, ys0 = min(xs0, r['x']), min(ys0, r['y'])
+            xs1, ys1 = max(xs1, r['x'] + r['w']), max(ys1, r['y'] + r['h'])
+    for f in model.route_cross_message_flows(diagram, blocks):
+        msgs.append({'id': f['id'], 'kind': 'message',
+                     'waypoints': list(f['waypoints']),
+                     'name': f.get('name', ''), 'label': (0, 0)})
+        for px, py in f['waypoints']:
+            xs0, ys0 = min(xs0, px), min(ys0, py)
+            xs1, ys1 = max(xs1, px), max(ys1, py)
+    for b in blocks:
+        if b['kind'] != 'box':
+            continue
+        r = b['rect']
+        xs0, ys0 = min(xs0, r['x']), min(ys0, r['y'])
+        xs1, ys1 = max(xs1, r['x'] + r['w']), max(ys1, r['y'] + r['h'])
+    return {'blocks': blocks, 'msgs': msgs, 'assocs': assocs,
+            'bbox': (xs0, ys0, xs1, ys1)}
+
+
+def make_plan(bbox, width=FW, margin=MARGIN):
+    """Масштаб и размер кадра по габариту схемы."""
+    bx0, by0, bx1, by1 = bbox
+    bw, bh = bx1 - bx0, by1 - by0
+    scale = (width - 2 * margin) / bw
+    fh = int(round(bh * scale + 2 * margin))
+    return {'scale': scale, 'fw': width, 'fh': fh, 'k': width / float(FW),
+            'ox': margin, 'oy': margin, 'bw': bw, 'bh': bh}
+
+
+def draw_layout(layout, ox, oy, X, Y, s, k):
+    """Структура в кадре: элементы, артефакты, рамки групп, линии тока,
+    контейнеры — рекурсивно (внутренности в рамке подпроцесса)."""
+    geom = layout['geom']
+    items = {it['id']: it for it in layout['items']}
+    parts = []
+    for g in model.group_frames(layout['items'], geom['boxes']):
+        parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
+                     'fill="none" stroke="%s" stroke-width="%.2f" '
+                     'stroke-dasharray="%.1f %.1f"/>'
+                     % (X(g['x'] + ox), Y(g['y'] + oy), g['w'] * s,
+                        g['h'] * s, LANE_INK, 0.6 * k, 4.0 * k, 3.0 * k))
+    for eid, box in geom['boxes'].items():
+        it = items.get(eid)
+        if it is None:
+            continue
+        parts.append(element_svg(it, X(box[0] + ox + box[2] / 2.0),
+                                 Y(box[1] + oy + box[3] / 2.0), s, k))
+    for pls in geom['places'].values():
+        for pl in pls:
+            parts.append(artifact_svg(pl['art'], X(pl['x'] + ox),
+                                      Y(pl['y'] + oy), s, k))
+    for f in geom['flows']:
+        fl = dict(f, waypoints=shift(f['waypoints'], ox, oy))
+        fl.setdefault('label', (0.0, 0.0))
+        parts.append(flow_svg(fl, X, Y, s, k))
+    for eid, child in layout.get('parts', {}).items():
+        b = geom['boxes'][eid]
+        cx0, cy0, _x1, _y1 = model.content_bbox(child['geom'])
+        parts += draw_layout(child, ox + b[0] + model.SUBPROCESS_PAD - cx0,
+                             oy + b[1] + model.SUBPROCESS_HEADER - cy0,
+                             X, Y, s, k)
+    return parts
+
+
+def rect_svg(r, X, Y, s, color, sw):
+    return ('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="none" '
+            'stroke="%s" stroke-width="%.2f"/>'
+            % (X(r['x']), Y(r['y']), r['w'] * s, r['h'] * s, color, sw))
+
+
+def svg_frame(scheme, plan, n_msg, n_assoc):
+    """SVG-кадр схемы: пулы/дорожки, элементы, линии тока, n_msg сообщений,
+    n_assoc ассоциаций."""
+    s, fw, fh, k = plan['scale'], plan['fw'], plan['fh'], plan['k']
+    bx0, by0 = scheme['bbox'][0], scheme['bbox'][1]
 
     def X(x):
-        return ox + x * s
+        return plan['ox'] + (x - bx0) * s
 
     def Y(y):
-        return oy + y * s
-
-    def path(items_, color, sw):
-        if not items_:
-            return ''
-        return ('<path d="%s" fill="none" stroke="%s" stroke-width="%.2f"/>'
-                % (''.join(items_), color, sw))
+        return plan['oy'] + (y - by0) * s
 
     parts = []
-    main, sub = [], []
-    for i in range(1, len(xs) - 1):
-        d = 'M%.2f %.2fV%.2f' % (X(xs[i]), Y(0), Y(H))
-        (main if i % n == 0 else sub).append(d)
-    for i in range(1, len(ys) - 1):
-        d = 'M%.2f %.2fH%.2f' % (X(0), Y(ys[i]), X(W))
-        (main if i % n == 0 else sub).append(d)
-    parts.append(path(sub, SUBNET, SUBNET_SW * k))
-    parts.append(path(main, NETWORK, NETWORK_SW * k))
-    parts.append('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" '
-                 'fill="none" stroke="%s" stroke-width="%.2f"/>'
-                 % (X(0), Y(0), W * s, H * s, INK, BORDER_SW * k))
-    for it in items:
-        bx = geom['boxes'][it['id']]
-        parts.append(element_svg(it, X(bx[0] + bx[2] / 2),
-                                 Y(bx[1] + bx[3] / 2), s, k))
-        for place in geom['places'].get(it['id'], ()):
-            parts.append(artifact_svg(place['art'], X(place['x']),
-                                      Y(place['y']), s, k))
-    for fl in geom['flows']:                        # линии тока
+    pools = []
+    for b in scheme['blocks']:
+        if b['kind'] == 'box':
+            pools.append(rect_svg(b['rect'], X, Y, s, POOL_INK, POOL_SW * k))
+            continue
+        shapes = b.get('shapes', {})
+        for sid, r in shapes.items():
+            if b.get('pool') and sid == b['pool']:
+                pools.append(rect_svg(r, X, Y, s, POOL_INK, POOL_SW * k))
+            else:
+                parts.append(rect_svg(r, X, Y, s, LANE_INK, LANE_SW * k))
+    parts = pools + parts
+    for b in scheme['blocks']:
+        if b['kind'] != 'process':
+            continue
+        parts += draw_layout(b['layout'], b['ox'], b['oy'], X, Y, s, k)
+    for fl in scheme['msgs'][:n_msg]:
         parts.append(flow_svg(fl, X, Y, s, k))
-    for fl in msg_flows[:n_msg]:                    # сообщения
-        parts.append(flow_svg(fl, X, Y, s, k))
-    for a in assoc_lines[:n_assoc]:                 # ассоциации
+    for a in scheme['assocs'][:n_assoc]:
         parts.append(assoc_svg(a['waypoints'], X, Y, s, k))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
             'viewBox="0 0 %d %d"><rect x="0" y="0" width="%d" height="%d" '
             'fill="#FFFFFF"/>%s</svg>'
             % (fw, fh, fw, fh, fw, fh, ''.join(parts)))
-
-
-def build_message_flows(diagram, boxes):
-    """Линии сообщений: waypoints по правилам msg6 (порядок XML).
-
-    Линии прокладываются по порядку XML; при наложении коридоров линия,
-    которая прокладывается второй, сдвигает свой уровень (см. msg6:
-    `route_message_flows`). Подпись — у стрелки (конец линии),
-    сбоку от последнего отрезка: над стрелкой, если линия падает вниз, и
-    под ней, если поднимается вверх.
-    """
-    out = []
-    for f in msg6.route_message_flows(diagram, boxes):
-        wps = f['waypoints']
-        dx = VISUAL_INDENT / 2.0
-        if wps[-1][1] > wps[-2][1]:            # падение вниз (цель ниже)
-            label = (wps[-1][0] + dx, wps[-1][1] - 20.0)
-        else:                                  # подъём вверх (цель выше)
-            label = (wps[-1][0] + dx, wps[-1][1] + 24.0)
-        out.append({
-            'id': f['id'], 'kind': 'message', 'waypoints': wps,
-            'label': label, 'name': f['name'],
-        })
-    return out
-
-
-def build_associations(diagram, boxes, places):
-    """Линии ассоциаций: прямая к артефакту; элемент↔элемент — трасса
-    сообщения (порядок XML; сдвиг — от уже проложенных линий сообщений)."""
-    msg = msg6.route_message_flows(diagram, boxes)
-    return msg6.association_lines(diagram, boxes, places,
-                                  avoid=[f['waypoints'] for f in msg])
 
 
 PAGE = ('<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
@@ -193,48 +248,34 @@ def shoot_frames(svgs, fh, fw=FW, out_dir=None):
     return paths
 
 
-def probe(msg_flows, assoc_lines):
+def probe(scheme, plan):
     """Печать модели шага 6 (для сверки, без рендера)."""
     print('message flows: %d, associations: %d'
-          % (len(msg_flows), len(assoc_lines)))
-    for fl in msg_flows:
-        print('  %-14s %-8s %s' % (fl['id'], fl['name'],
-                                   ' '.join('(%.1f,%.1f)' % p
-                                            for p in fl['waypoints'])))
-    for a in assoc_lines:
-        print('  %-14s %s' % (a['id'], ' '.join('(%.1f,%.1f)' % p
-                                                for p in a['waypoints'])))
+          % (len(scheme['msgs']), len(scheme['assocs'])))
+    print('scheme geometry: %.0f x %.0f (scale %.4f, frame %d x %d)'
+          % (plan['bw'], plan['bh'], plan['scale'], FW, plan['fh']))
+    for fl in scheme['msgs']:
+        print('  msg  %-14s %s' % (fl['id'], ' '.join('(%.1f,%.1f)' % p
+                                                      for p in fl['waypoints'])))
+    for a in scheme['assocs']:
+        print('  assoc %-20s %s' % (a['id'], ' '.join('(%.1f,%.1f)' % p
+                                                      for p in a['waypoints'])))
 
 
 def main(probe_only=False):
-    diagram = Diagram(path=EX1)
-    grid, items = grid3.build_network(diagram)
-    widths, heights = list(grid.widths), list(grid.heights)
-    for item in grid3.placement_order(items):
-        widths, heights = grid3.place(grid, item, widths, heights)
-    flows = route_sequence_flows(diagram, grid, items, widths, heights)
-    state0 = compress5.build_state(grid, items, diagram, flows, widths, heights)
-    state, log = compress5.compress(state0)
-    boxes, sflows = compress5.derive(state)
-    flow_map = {f['id']: f for f in sflows}
-    places = resolve_artifacts(grid, items, state['widths'], state['heights'],
-                               flow_map, slots=state['pos'])
-    msg_flows = build_message_flows(diagram, boxes)
-    assoc_lines = build_associations(diagram, boxes, places)
+    diagram = Diagram(path=EX2)
+    scheme = collect(diagram)
+    plan = make_plan(scheme['bbox'])
     if probe_only:
-        probe(msg_flows, assoc_lines)
+        probe(scheme, plan)
         return
-    geom = {'widths': state['widths'], 'heights': state['heights'],
-            'boxes': boxes, 'places': places, 'flows': sflows}
-    total_w, total_h = sum(state['widths']), sum(state['heights'])
-    plan = make_plan(total_w, total_h, grid.n_branches)
+    n_msg, n_assoc = len(scheme['msgs']), len(scheme['assocs'])
     states = [(0, 0)]
-    states += [(i + 1, 0) for i in range(len(msg_flows))]
-    states += [(len(msg_flows), j + 1) for j in range(len(assoc_lines))]
+    states += [(i + 1, 0) for i in range(n_msg)]
+    states += [(n_msg, j + 1) for j in range(n_assoc)]
     durations = [START_HOLD] + [STEP_HOLD] * (len(states) - 1)
     durations[-1] += END_HOLD
-    svgs = [svg_frame(geom, plan, items, msg_flows, nm, assoc_lines, na)
-            for nm, na in states]
+    svgs = [svg_frame(scheme, plan, nm, na) for nm, na in states]
     print('frames:', len(svgs), flush=True)
     paths = shoot_frames(svgs, plan['fh'])
     frames = prepare_frames(paths, crop=False)
@@ -242,12 +283,10 @@ def main(probe_only=False):
     gif = save_gif(frames, os.path.join(IMAGES, GIF_NAME), durations,
                    colors=32)
     kpng = PNG_FW / float(FW)
-    hi_plan = make_plan(total_w, total_h, grid.n_branches, width=PNG_FW,
-                        margin=MARGIN * kpng)
+    hi_plan = make_plan(scheme['bbox'], width=PNG_FW, margin=MARGIN * kpng)
     nm, na = states[-1]
-    hi_path = shoot_frames(
-        [svg_frame(geom, hi_plan, items, msg_flows, nm, assoc_lines, na)],
-        hi_plan['fh'], hi_plan['fw'], WORK / 'png')[0]
+    hi_path = shoot_frames([svg_frame(scheme, hi_plan, nm, na)],
+                           hi_plan['fh'], hi_plan['fw'], WORK / 'png')[0]
     png = os.path.join(IMAGES, PNG_NAME)
     shutil.copyfile(hi_path, png)
     print('gif:', gif)

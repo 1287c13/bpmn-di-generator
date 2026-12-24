@@ -23,8 +23,8 @@ from bmlab.webshots import Shooter
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
 WEB = os.path.join(SCRIPT_DIR, 'web')
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 
 # промежуточные кадры и состояния — вне репозитория (системный temp)
 WORK = os.environ.get('BPMN_VIZ_WORK') or os.path.join(
@@ -155,12 +155,12 @@ def build_states(run, events, hide_labels=None, xml=None):
 def main(probe=False):
     os.makedirs(IMAGES, exist_ok=True)
     os.makedirs(SHOTS, exist_ok=True)
-    run = proto.StepRun(EX1)
+    run = proto.StepRun(EX2)
     events = collect_events(run)
     # имена событий лишние — скрываем подписи стартовых/конечных событий
     event_tags = {'startEvent', 'endEvent', 'intermediateCatchEvent',
                   'intermediateThrowEvent', 'boundaryEvent'}
-    hide_labels = [nid for nid, n in run.diagram.nodes.items()
+    hide_labels = [nid for nid, n in run.pdiagram.nodes.items()
                    if n['tag'] in event_tags]
     states = build_states(run, events, hide_labels,
                           strip_names(run.source_xml))

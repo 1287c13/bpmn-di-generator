@@ -40,8 +40,8 @@ from step7_gif import label_svg
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))   # visualizer
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)                   # корень репозитория
-EX1 = os.path.join(REPO_ROOT, 'examples', '1', '1.bpmn')
-IMAGES = os.path.join(REPO_ROOT, 'docs', 'images')
+EX2 = os.path.join(REPO_ROOT, 'examples', '2', '2.bpmn')
+IMAGES = os.path.join(REPO_ROOT, 'docs', 'images', 'example-2')
 WORK = Path(tempfile.gettempdir()) / 'bpmn-layout-viz' / 'step8'
 FRAMES = WORK / 'frames'
 
@@ -279,7 +279,7 @@ def probe(boxes0, boxes_f, log, diagram, items, fds, places0, labels7rec):
 
 
 def main(probe_only=False):
-    diagram = Diagram(path=EX1)
+    diagram = Diagram(path=EX2)
     grid, items = grid3.build_network(diagram)
     widths, heights = list(grid.widths), list(grid.heights)
     for item in grid3.placement_order(items):
@@ -297,11 +297,13 @@ def main(probe_only=False):
     places0 = labels7.geometry(state_f, diagram, grid, items)['places']
     arts = bands8.artifact_offsets(places0, boxes0)
     roles = {it['id']: it['role'] for it in items}
+    attached = {it['id']: it['attached'] for it in items
+                if it.get('attached')}
     boxes_f, log = bands8.compact(
         fds, boxes0, cols, rows, arts,
         labels_ok=lambda nb: bands8._labels_ok(diagram, items, fds, nb,
                                                places0, boxes0),
-        roles=roles, lane_gap=bands8.LANE_GAP)
+        roles=roles, lane_gap=bands8.LANE_GAP, attached=attached)
 
     if probe_only:
         probe(boxes0, boxes_f, log, diagram, items, fds, places0, lab7)
