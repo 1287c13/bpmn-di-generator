@@ -3763,8 +3763,12 @@ def move_event_fragments(diagram, items, fds, boxes, arts, roles,
 
     Кандидаты — от краёв чужих боксов: x — правый край чужого бокса плюс
     space (и левый минус space и ширина фрагмента), y — край чужого бокса
-    плюс-минус space и высота фрагмента, плюс верх полосы своей роли; по
-    возрастанию x, затем y. Требования к кандидату:
+    плюс-минус space и высота фрагмента, плюс верх полосы своей роли.
+    **По вертикали первым идёт текущее положение фрагмента**: если он
+    помещается просто сдвигом по X — переносится только по X (схема
+    ровнее); другие y в полосе роли — лишь если по X места не нашлось.
+    Перебор — по y (текущее → остальные по возрастанию), внутри y — по x
+    возрастанию. Требования к кандидату:
 
       * y — внутри полосы своей роли (диапазон содержимого дорожки):
         высота дорожки не меняется;
@@ -3805,14 +3809,18 @@ def move_event_fragments(diagram, items, fds, boxes, arts, roles,
             ys.add(b[1] - space - h)           # выше
         ys.add(top)
         xs = sorted(x for x in xs if x >= fx1 + EPS or x + w <= fx0 - EPS)
-        ys = sorted(y for y in ys
-                    if y >= top - EPS and y + h <= bottom + EPS)
+        # по вертикали — сначала текущее положение фрагмента: сдвиг только
+        # по X (схема ровнее); другие y в полосе роли — лишь если там места нет
+        ys_rest = sorted(y for y in ys if y >= top - EPS
+                         and y + h <= bottom + EPS and abs(y - fy0) > EPS)
+        ys = ([fy0] if fy0 >= top - EPS and fy0 + h <= bottom + EPS
+              else []) + ys_rest
+        xs = [x for x in xs
+              if any(roles.get(e) != role and boxes[e][0] < x + w
+                     and x < boxes[e][0] + boxes[e][2] for e in others)]
         moved = False
-        for x in xs:
-            if not any(roles.get(e) != role and boxes[e][0] < x + w
-                       and x < boxes[e][0] + boxes[e][2] for e in others):
-                continue                       # не створ чужих элементов
-            for y in ys:
+        for y in ys:                           # створ чужих элементов — в xs
+            for x in xs:
                 nb = {k: list(v) for k, v in boxes.items()}
                 for i in ids:                  # перенос целиком
                     nb[i][0] += x - fx0
