@@ -97,7 +97,7 @@ description: 'Правила и контекст работы над проек�
 | `visualizer/bmlab/` | эталон шагов для иллюстраций: `proto.py`, `model.py`, `grid3.py`, `arrows4.py`, `compress5.py`, `msg6.py`, `labels7.py`, `bands8.py`, `webshots.py`, `gifs.py`, `palette.py` |
 | `visualizer/web/` | `viewer.html` + вендор bpmn-js (`vendor/bpmn-viewer.js`) |
 | `examples/1/` | `1.bpmn`, `1-autolayout.bpmn` + `1-autolayout.PNG` (результат прототипа), `1.PNG` |
-| `examples/2/` | `2.bpmn` (2 процесса, 3 участника, transaction, boundary, группы, артефакты), `2-autolayout.bpmn` + `2-autolayout.PNG` |
+| `examples/2/` | `2.bpmn` (2 процесса, 3 участника, transaction, boundary, группы, артефакты; DI-слой нарисован наивно — как у новичка, семантика и размеры те же), `2.PNG` (рендер наивного исходника), `2-autolayout.bpmn` + `2-autolayout.PNG` |
 | `skills/` | этот скилл: `SKILL.md`, `BACKLOG.md`, `docs/handoff.md` (архив) |
 
 ## Проверка запуском
