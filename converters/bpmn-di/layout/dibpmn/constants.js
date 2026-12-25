@@ -51,10 +51,10 @@ export const DETOUR_TURN = 100.0;      // штраф обходного марш
 export const DETOUR_OVERLAP = 4.0;     // штраф за пиксель наложения на линию
 
 // --- шаг 7: подписи ---------------------------------------------------------
-export const LABEL_FONT = 12.0;
-export const CHAR_W = 0.50 * LABEL_FONT;    // 6.0 — ширина символа
-export const LINE_H = 1.10 * LABEL_FONT;    // 13.2 — высота строки
-export const LABEL_MAX_W = 90.0;            // макс. ширина плашки (15 символов)
+export const LABEL_FONT = 12.2;             // 12.0 + 0.2: плашки считались тесновато
+export const CHAR_W = 0.50 * LABEL_FONT;    // 6.1 — ширина символа
+export const LINE_H = 1.10 * LABEL_FONT;    // 13.42 — высота строки
+export const LABEL_MAX_W = 90.0;            // макс. ширина плашки (≈ 14.7 символов)
 export const OFFSET = 10.0;                 // отступ подписи от точки выхода/маркера
 export const FLOW_LABEL_GAP = 2.0;          // подпись ветки — вплотную к waypoint
 export const MAX_PASSES = 100;              // предохранитель цикла стабилизации шага 7

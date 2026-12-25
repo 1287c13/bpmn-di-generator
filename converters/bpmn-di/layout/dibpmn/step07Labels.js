@@ -95,16 +95,6 @@ export function collectLabels(diagram, items, geo) {
       w: plate.w, h: plate.h, lines: plate.lines, waypoints: f.waypoints,
     });
   }
-  for (const a of geo.assoc) {
-    const name = String(a.name || '').trim();
-    if (!name) continue;
-    const plate = plateSize(name);
-    out.push({
-      kind: 'assoc', id: a.id, text: name,
-      w: plate.w, h: plate.h, lines: plate.lines,
-      p0: a.p0, p1: a.p1, waypoints: a.waypoints,
-    });
-  }
   return out;
 }
 
@@ -148,8 +138,9 @@ export function bendCandidates(b, w, h) {
 }
 
 /**
- * Кандидаты подписи сообщения: у маркера стрелки, затем вдоль линии
- * (горизонтальные участки — первыми, затем вертикальные).
+ * Кандидаты подписи сообщения: рядом со входящей стрелкой (у маркера),
+ * затем вдоль линии — середина последнего отрезка и середина горизонтального
+ * коридора.
  */
 export function msgCandidates(wps, w, h) {
   const out = [];
@@ -167,14 +158,6 @@ export function msgCandidates(wps, w, h) {
       const mx = (a[0] + b[0]) / 2.0;
       out.push([ 'mid-h-dn', [ mx - w / 2.0, a[1] + OFFSET, w, h ] ]);
       out.push([ 'mid-h-up', [ mx - w / 2.0, a[1] - OFFSET - h, w, h ] ]);
-    }
-  }
-  for (let i = 0; i + 1 < wps.length; i += 1) {            // середина вертикали
-    const a = wps[i], b = wps[i + 1];
-    if (Math.abs(a[0] - b[0]) < EPS && Math.abs(a[1] - b[1]) > EPS) {
-      const my = (a[1] + b[1]) / 2.0;
-      out.push([ 'mid-v-r', [ a[0] + OFFSET, my - h / 2.0, w, h ] ]);
-      out.push([ 'mid-v-l', [ a[0] - OFFSET - w, my - h / 2.0, w, h ] ]);
     }
   }
   return out;

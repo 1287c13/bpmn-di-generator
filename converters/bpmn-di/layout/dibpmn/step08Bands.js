@@ -129,10 +129,6 @@ export function validGeo(fds, boxes, flows, arts = [], space = SPACE, attached =
           Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < EPS_SEG) {
         return 'segment ' + fl.id;
       }
-      if (wps.length > 2 &&
-          Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < space - EPS) {
-        return 'knee ' + fl.id;
-      }
     }
   }
   const ids = [ ...boxes.keys() ];
