@@ -1,8 +1,11 @@
-﻿// РџСЂРѕРіРѕРЅ РїРѕСЂС‚Р° РїРѕ РјРѕРґРµР»Рё (С„РёРєСЃС‚СѓСЂРµ) вЂ” РґР»СЏ СЃРІРµСЂРєРё СЃ РїСЂРѕС‚РѕС‚РёРїРѕРј.
+// Прогон порта по модели (фикстуре) — для сверки с прототипом.
 //
-// РџРѕРІС‚РѕСЂСЏРµС‚ РѕСЂРєРµСЃС‚СЂРѕРІРєСѓ `layout_structure` С€Р°РіРѕРІ 1вЂ“5 Рё РѕС‚РґР°С‘С‚ С‚Сѓ Р¶Рµ РіРµРѕРјРµС‚СЂРёСЋ,
-// С‡С‚Рѕ РїРµС‡Р°С‚Р°РµС‚ `tests/bpmn-di/reference.py`.
+// Повторяет оркестровку `layout_structure` шагов 1–5 и отдаёт ту же геометрию,
+// что печатает `tests/bpmn-di/reference.py`.
 
+import {
+  CONTAINER_TAGS, DEFAULT_SIZES,
+} from '../../converters/bpmn-di/layout/dibpmn/constants.js';
 import { buildDiagram } from '../../converters/bpmn-di/layout/dibpmn/diagram.js';
 import { BpmnDiLayoutGenerator } from '../../converters/bpmn-di/layout/dibpmn/BpmnDiLayoutGenerator.js';
 import {
@@ -187,4 +190,67 @@ export function runGenerator(model) {
     }
   }
   return { nodes, flows };
+}
+
+/** Ключ `DEFAULT_SIZES` для тега — независимо от `defaultShapeSize`. */
+function defaultSizeKey(tag, collapsed) {
+  if (tag === 'startEvent' || tag === 'endEvent'
+      || tag === 'intermediateThrowEvent' || tag === 'intermediateCatchEvent'
+      || tag === 'boundaryEvent') return 'event';
+  if (String(tag).includes('Gateway')) return 'gateway';
+  if (CONTAINER_TAGS.has(tag)) return collapsed ? 'task' : 'subProcess';
+  if (tag === 'dataObjectReference') return 'dataObjectRef';
+  if (tag === 'dataStoreReference') return 'dataStoreRef';
+  if (tag === 'textAnnotation') return 'textAnnotation';
+  return 'task';
+}
+
+/** `bounds` формы: `null` — размеры по умолчанию, иначе `DEFAULT_SIZES`. */
+function stampBounds(element, tag, collapsed, withDefaults) {
+  if (!withDefaults) {
+    element.bounds = null;
+    return;
+  }
+  const size = DEFAULT_SIZES[defaultSizeKey(tag, collapsed)];
+  element.bounds = { width: size.width, height: size.height };
+}
+
+/**
+ * Прогон «модель без bounds» (PORT-CONTRACT.md, §1.1): две копии модели — у
+ * всех узлов `bounds: null` (размеры форм даёт `defaultShapeSize`) и `bounds`
+ * равны `DEFAULT_SIZES` (та же форма `{ width, height }`, что у `bounds`).
+ * Геометрия обоих прогонов обязана совпасть: `defaultShapeSize` обязан
+ * отдавать ровно `DEFAULT_SIZES`.
+ */
+export function runNoBounds(model) {
+  const noBounds = JSON.parse(JSON.stringify(model));
+  const defaults = JSON.parse(JSON.stringify(model));
+
+  const stampModel = (variant, withDefaults) => {
+    for (const process of variant.processes || []) {
+      const visit = (nodes) => {
+        for (const node of nodes || []) {
+          stampBounds(node, node.tag, node.isExpanded === false, withDefaults);
+          visit(node.children);
+        }
+      };
+      visit(process.flowNodes);
+      for (const ref of process.dataObjectRefs || []) {
+        stampBounds(ref, 'dataObjectReference', false, withDefaults);
+      }
+      for (const ref of process.dataStores || []) {
+        stampBounds(ref, 'dataStoreReference', false, withDefaults);
+      }
+    }
+    const collab = variant.collaboration;
+    if (collab) {
+      for (const annotation of collab.textAnnotations || []) {
+        stampBounds(annotation, 'textAnnotation', false, withDefaults);
+      }
+    }
+  };
+
+  stampModel(noBounds, false);
+  stampModel(defaults, true);
+  return { noBounds: runDi(noBounds), defaults: runDi(defaults) };
 }

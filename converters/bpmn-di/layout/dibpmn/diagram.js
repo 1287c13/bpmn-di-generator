@@ -22,17 +22,18 @@ import { CONTAINER_TAGS, DEFAULT_SIZES } from './constants.js';
 
 /** Размер формы по умолчанию для тега (без исходного DI-слоя). */
 export function defaultShapeSize(tag, collapsed = false) {
+  // `DEFAULT_SIZES` записаны как `{ width, height }` (числа конвертера `bpmn`),
+  // а адаптер и дальше по коду ждёт `{ w, h }` — как у `boundsSize`.
+  const pick = (key) => ({ w: DEFAULT_SIZES[key].width, h: DEFAULT_SIZES[key].height });
   if (tag === 'startEvent' || tag === 'endEvent' ||
       tag === 'intermediateThrowEvent' || tag === 'intermediateCatchEvent' ||
-      tag === 'boundaryEvent') return { ...DEFAULT_SIZES.event };
-  if (String(tag).includes('Gateway')) return { ...DEFAULT_SIZES.gateway };
-  if (CONTAINER_TAGS.has(tag)) {
-    return collapsed ? { ...DEFAULT_SIZES.task } : { ...DEFAULT_SIZES.subProcess };
-  }
-  if (tag === 'dataObjectReference') return { ...DEFAULT_SIZES.dataObjectRef };
-  if (tag === 'dataStoreReference') return { ...DEFAULT_SIZES.dataStoreRef };
-  if (tag === 'textAnnotation') return { ...DEFAULT_SIZES.textAnnotation };
-  return { ...DEFAULT_SIZES.task };
+      tag === 'boundaryEvent') return pick('event');
+  if (String(tag).includes('Gateway')) return pick('gateway');
+  if (CONTAINER_TAGS.has(tag)) return pick(collapsed ? 'task' : 'subProcess');
+  if (tag === 'dataObjectReference') return pick('dataObjectRef');
+  if (tag === 'dataStoreReference') return pick('dataStoreRef');
+  if (tag === 'textAnnotation') return pick('textAnnotation');
+  return pick('task');
 }
 
 function boundsSize(bounds) {
@@ -131,11 +132,15 @@ export function buildDiagram(model) {
     }
   };
 
-  const addAssociation = (assoc, source, target) => {
+  // `withName = false` — привязка данными (`dataInputAssociation` /
+  // `dataOutputAssociation`): в BPMN у неё нет подписи. Модель ЯРБП кладёт в
+  // `name` имя объекта данных (для прежнего DI), а порт принял бы его за
+  // подпись ассоциации и пытался поставить плашку.
+  const addAssociation = (assoc, source, target, withName = true) => {
     if (!assoc || !assoc.id) return;
     diagram.associations.set(assoc.id, {
       id: assoc.id,
-      name: assoc.name || '',
+      name: withName ? (assoc.name || '') : '',
       source,
       target,
     });
@@ -156,10 +161,10 @@ export function buildDiagram(model) {
   const walkAssocNodes = (nodes) => {
     for (const node of nodes || []) {
       for (const assoc of node.dataInputAssocs || []) {
-        addAssociation(assoc, assoc && assoc.sourceRef, node.id);
+        addAssociation(assoc, assoc && assoc.sourceRef, node.id, false);
       }
       for (const assoc of node.dataOutputAssocs || []) {
-        addAssociation(assoc, node.id, assoc && assoc.targetRef);
+        addAssociation(assoc, node.id, assoc && assoc.targetRef, false);
       }
       if (node.children && node.children.length) walkAssocNodes(node.children);
     }

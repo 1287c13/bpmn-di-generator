@@ -80,6 +80,19 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
 тоже тратит ~70 с, порт близок к этому (полосные сжатия и перебор подписей
 идут с полным пересчётом геометрии).
 
+## Контракт порта yarbp (PORT-CONTRACT.md)
+
+§1 контракта внесён в upstream; структура каталога и точки входа (§2)
+сохранены. Изменённые файлы:
+
+| Файл | Что сделано |
+| --- | --- |
+| `layout/dibpmn/diagram.js` | `defaultShapeSize` отдаёт `{ w, h }` (`DEFAULT_SIZES` записаны как `{ width, height }`); у привязок данными (`dataInputAssociation` / `dataOutputAssociation`) имя не берётся — в BPMN у них нет подписи |
+| `suggestions.js` | `doc` директивы `! алгоритм-автораскладки` строится из `LAYOUT_ALGORITHM_TITLES` |
+| `tests/bpmn-di/run.py`, `tests/bpmn-di/port.js` | прогон `--no-bounds`: модель с `bounds: null` у всех узлов против модели, где `bounds` равны `DEFAULT_SIZES` (геометрия совпадает с допуском 1e-6) |
+
+Новых полей модели адаптеру `diagram.js` не понадобилось (§3.5).
+
 ## Отличия порта от исходника
 
 1. **Вход — модель, а не файл.** Прототип разбирает `.bpmn` и берёт размеры
@@ -101,6 +114,11 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
    считает раскладку целиком.
 8. **Директива `! не-сдвигать-события-конца`** разбирается (словарь подсказок
    её знает), но порт её не читает — у него своя раскладка конечных событий.
+9. **Имя привязки данными не подпись.** Модель yarbp кладёт в `name` у
+   `dataInputAssociation` / `dataOutputAssociation` имя объекта данных
+   (наследство прежнего DI); в BPMN подписи у привязки нет — адаптер имя
+   отбрасывает, иначе шаг 7 пытается поставить плашку и падает
+   (`labels: no place for DataOutputAssociation_1 ...`).
 
 ## Директивы
 
@@ -119,6 +137,8 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
 python tests\bpmn-di\run.py                                   # шаги 1–5 на simple.bpmn
 python tests\bpmn-di\run.py --di                              # DI-слой simple.bpmn
 python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
+python tests\bpmn-di\run.py --no-bounds                       # модель без bounds vs DEFAULT_SIZES
+python tests\bpmn-di\run.py --no-bounds examples\1\1.bpmn
 ```
 
 `run.py` поднимает локальный HTTP-сервер (Chrome не грузит ES-модули из
@@ -127,6 +147,9 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
 (`bpmn-di-generator.py`). `--di` сверяет итоговый DI-словарь (`shapes` +
 `edges`) с `BpmnLayoutGenerator.generate_di_layer`; без флага сверяются
 промежуточные шаги 1–5 и проверяется, что генератор заполняет геометрию.
+`--no-bounds` — прогон «модель без `bounds`»: одна и та же модель с
+`bounds: null` у всех узлов и с `bounds`, равными `DEFAULT_SIZES`, — геометрия
+обоих прогонов обязана совпасть (допуск 1e-6).
 
 `examples/2/2.bpmn` считается долго (прототип ~70 с), поэтому запускать её
 лучше отдельной командой, а не в общем прогоне.

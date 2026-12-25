@@ -8,6 +8,10 @@
   2. `port.js` в headless Chrome считает ту же геометрию портом;
   3. числа сравниваются с допуском `TOL`.
 
+Режимы: `--di` — итоговый DI-словарь порта против `generate_di_layer`
+прототипа; `--no-bounds` — модель без `bounds` (`bounds: null` у всех узлов)
+против модели, где `bounds` равны `DEFAULT_SIZES` (геометрия должна совпасть).
+
 Код возврата — 0, если все кейсы совпали.
 """
 
@@ -77,6 +81,25 @@ const out = document.getElementById('out');
 try {
   const model = JSON.parse(document.getElementById('model').textContent);
   out.textContent = JSON.stringify(runDi(model));
+} catch (error) {
+  out.textContent = JSON.stringify({ error: String(error && error.stack || error) });
+}
+</script>
+</body></html>
+"""
+
+
+NO_BOUNDS_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>no-bounds</title></head>
+<body>
+<script type="application/json" id="model">%s</script>
+<pre id="out"></pre>
+<script type="module">
+import { runNoBounds } from './port.js';
+const out = document.getElementById('out');
+try {
+  const model = JSON.parse(document.getElementById('model').textContent);
+  out.textContent = JSON.stringify(runNoBounds(model));
 } catch (error) {
   out.textContent = JSON.stringify({ error: String(error && error.stack || error) });
 }
@@ -188,6 +211,30 @@ def run_port_di(model, chrome, base_url):
     return data
 
 
+def run_port_no_bounds(model, chrome, base_url):
+    """Прогон «модель без bounds»: `bounds: null` против `bounds = DEFAULT_SIZES`."""
+    page = os.path.join(HERE, '_no_bounds.html')
+    with io.open(page, 'w', encoding='utf-8') as f:
+        f.write(NO_BOUNDS_PAGE % json.dumps(model, ensure_ascii=False))
+    url = '%s/tests/bpmn-di/_no_bounds.html' % base_url
+    proc = subprocess.run([
+        chrome, '--headless=new', '--disable-gpu',
+        '--virtual-time-budget=600000',
+        '--dump-dom', url,
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
+    dom = proc.stdout.decode('utf-8', 'replace')
+    match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
+    if not match:
+        raise RuntimeError('no-bounds: нет <pre id="out"> в выводе Chrome')
+    text = html.unescape(match.group(1)).strip()
+    if not text:
+        raise RuntimeError('no-bounds: пустой результат')
+    data = json.loads(text)
+    if 'error' in data:
+        raise RuntimeError('no-bounds: ' + data['error'])
+    return data
+
+
 def diff_float(path, a, b, out):
     if a is None or b is None:
         if a != b:
@@ -226,8 +273,24 @@ def compare(structure, a, b, path, out):
         out.append('%s: %r != %r' % (path, a, b))
 
 
-def run_case(path, chrome, ref, base_url, smoke=False, di_mode=False):
+def run_case(path, chrome, ref, base_url, smoke=False, di_mode=False,
+             no_bounds_mode=False):
     name = os.path.basename(path)
+    if no_bounds_mode:
+        got = run_port_no_bounds(ref.build_model(path), chrome, base_url)
+        diffs = []
+        compare(True, got['noBounds'], got['defaults'],
+                name + ' (bounds: null vs DEFAULT_SIZES)', diffs)
+        if diffs:
+            print('FAIL %s (модель без bounds): %d расхождений' % (name, len(diffs)))
+            for line in diffs[:25]:
+                print('   ', line)
+            return False
+        print('OK   %s: модель без bounds совпала с bounds=DEFAULT_SIZES '
+              '(%d фигур, %d рёбер)' % (
+                  name, len(got['noBounds']['shapes']),
+                  len(got['noBounds']['edges'])))
+        return True
     payload = {
         'model': ref.build_model(path),
         'reference': None if (smoke or di_mode) else ref.reference(path),
@@ -277,6 +340,7 @@ def main():
     args = [ a for a in sys.argv[1:] if not a.startswith('--') ]
     smoke = '--smoke' in flags
     di_mode = '--di' in flags
+    no_bounds_mode = '--no-bounds' in flags
     cases = args or [os.path.join(HERE, 'cases', 'simple.bpmn')]
     chrome = browser()
     if chrome is None:
@@ -291,7 +355,8 @@ def main():
             print('нет файла:', path)
             ok = False
             continue
-        ok = run_case(path, chrome, ref, base_url, smoke, di_mode) and ok
+        ok = run_case(path, chrome, ref, base_url, smoke, di_mode,
+                      no_bounds_mode) and ok
     server.shutdown()
     return 0 if ok else 1
 
