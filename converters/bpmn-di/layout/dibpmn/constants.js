@@ -72,6 +72,11 @@ export const SUBPROCESS_HEADER = 2 * OFFSET + LINE_H;    // полоса име�
 export const EPS = 1e-6;                 // порог сравнения координат
 export const MIN_SIZE = CORRIDOR_MIN;    // g — пустой коридор (шаг 5)
 export const POOL_HEADER = 30.0;         // ширина шапки пула
+export const POOL_LABEL_LINES = Math.floor(POOL_HEADER / LINE_H);  // 2 — строк
+                                      // имени участника в шапке пула: имя
+                                      // рисуется в шапке повёрнутым, поперёк
+                                      // шапки помещается столько строк LINE_H,
+                                      // строки идут вдоль высоты пула
 export const POOL_PAD = 20.0;            // отступ содержимого от линий пула/дорожек
 export const LANE_GAP = 2 * POOL_PAD;    // мин. зазор между содержимым дорожек
 export const POOL_GAP = 40.0;            // зазор между пулами процессов по вертикали

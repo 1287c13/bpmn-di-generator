@@ -161,6 +161,15 @@ for name in ('examples/1/1.bpmn', 'examples/2/2.bpmn'):
 - `--probe` генераторов = числа прототипа на примере 2 (`bmlab` — его адаптер);
   перед долгим рендером — сначала `--probe`.
 
+Проверка порта (JS) после правки алгоритма — `python tests\bpmn-di\run.py --di`
+на кейсах (`tests\bpmn-di\cases\*.bpmn`, `examples\1\1.bpmn`,
+`examples\yarbp-N\yarbp-N.bpmn`): DI порта обязан совпасть с DI прототипа
+(допуск 1e-6). Кейсы ЯРБП перегенерируются конвертером `bpmn-di` проекта
+yarbp (сериализатор тот же — `serializeBpmn.js`), затем PNG —
+`python visualizer\bmlab\examples_png.py yarbp-N`; порядок и числа — в
+BACKLOG, раздел «Кейсы yarbp-1..11». Пример без дорожек: `examples/yarbp-1`
+— 7 фигур, 6 рёбер, пул сам поднимается по имени (`POOL_LABEL_LINES`).
+
 ## Грабли (самое операционное; полный список — в архиве)
 
 - шелл режет команды > 30 с → тяжёлое запускать фоном

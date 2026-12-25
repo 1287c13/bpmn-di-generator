@@ -104,8 +104,9 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
    по тегу не строит).
 3. **Порядок дорожек.** Прототип сортирует дорожки по `y` фигуры дорожки из
    DI; в модели геометрии дорожек нет — порядок берётся как объявлен.
-4. **Узел вне дорожек** получает роль 1 (в `.bpmn` из bpmn.io такого не
-   бывает; в разметке — обычное дело).
+4. **Узел вне дорожек** получает роль 1 — как в исходнике (`role_of`): у
+   процесса без `laneSet` одна дорожка, пул без дорожек получает свою рамку
+   вокруг содержимого (`pool_shapes`).
 5. **Членство в группах** — по `group.owners` модели (в исходнике — по
    `categoryValueRef` узла).
 6. **Сноски** берутся из `collaboration.textAnnotations` (yarbp переносит туда
@@ -137,6 +138,7 @@ python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
 python tests\bpmn-di\run.py                                   # шаги 1–5 на simple.bpmn
 python tests\bpmn-di\run.py --di                              # DI-слой simple.bpmn
 python tests\bpmn-di\run.py --di examples\1\1.bpmn examples\2\2.bpmn
+python tests\bpmn-di\run.py --di tests\bpmn-di\cases\pool-no-lanes.bpmn
 python tests\bpmn-di\run.py --no-bounds                       # модель без bounds vs DEFAULT_SIZES
 python tests\bpmn-di\run.py --no-bounds examples\1\1.bpmn
 ```

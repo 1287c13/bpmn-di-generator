@@ -107,6 +107,10 @@ SUBPROCESS_HEADER = 2 * OFFSET + LINE_H  # полоса имени сверху 
 EPS = 1e-6              # порог сравнения координат
 MIN_SIZE = CORRIDOR_MIN  # g — пустой коридор (шаг 5)
 POOL_HEADER = 30.0      # ширина шапки пула (полоса Participant слева)
+POOL_LABEL_LINES = int(POOL_HEADER // LINE_H)  # 2 — строк имени участника
+                        # в шапке пула: имя рисуется в шапке повёрнутым на
+                        # четверть оборота, поперёк шапки помещается столько
+                        # строк LINE_H, строки идут вдоль высоты пула
 POOL_PAD = 20.0         # отступ содержимого от линий пула и дорожек
 LANE_GAP = 2 * POOL_PAD  # мин. зазор между содержимым соседних дорожек
 POOL_GAP = 40.0         # зазор между пулами процессов по вертикали
@@ -761,9 +765,14 @@ def is_collapsed(diagram, eid):
 
 def role_of(diagram, eid):
     """Роль элемента — номер его дорожки (с 1): дорожки упорядочены по
-    геометрии исходника сверху вниз (см. Diagram._order_lanes)."""
+    геометрии исходника сверху вниз (см. Diagram._order_lanes).
+
+    Элемент вне дорожек (в процессе нет laneSet — пул без дорожек, или
+    элемент не попал в flowNodeRef дорожек) — роль 1: у структуры одна
+    дорожка, как у подпроцесса.
+    """
     idx = diagram.lane_index(eid)
-    return None if idx is None else idx + 1
+    return 1 if idx is None else idx + 1
 
 
 def assign_roles(diagram, elems, branch):
@@ -4065,6 +4074,27 @@ def _rect_dict(rect, ox=0.0, oy=0.0):
     return {'x': rect[0] + ox, 'y': rect[1] + oy, 'w': rect[2], 'h': rect[3]}
 
 
+def pool_name_extent(name):
+    """Длина имени участника вдоль высоты пула (полоса шапки пула).
+
+    Имя участника рисуется в шапке пула повёрнутым на четверть оборота:
+    строки идут вдоль высоты пула, а поперёк шапки их помещается
+    POOL_LABEL_LINES строк (шапка шириной POOL_HEADER вмещает
+    POOL_HEADER / LINE_H строк). Имя набивается в это число строк жадно
+    (слово не рвётся) при наименьшей ёмкости строки; длина — самая длинная
+    строка по метрике подписей шага 7 (CHAR_W).
+    """
+    words = (name or '').split()
+    if not words:
+        return 0.0
+    cap = max(len(word) for word in words)
+    lines = wrap_words(words, cap)
+    while len(lines) > POOL_LABEL_LINES:
+        cap += 1
+        lines = wrap_words(words, cap)
+    return max(len(line) for line in lines) * CHAR_W
+
+
 def pool_shapes(diagram, items, geom, process_id=None):
     """Пул (Participant) и дорожки процесса — рамка вокруг его раскладки.
 
@@ -4081,13 +4111,22 @@ def pool_shapes(diagram, items, geom, process_id=None):
       * пул — рамка дорожек плюс шапка POOL_HEADER слева (полоса имени
         участника, как в исходных схемах); рамку пула получает участник
         этого процесса (pool_participant) — пулы других процессов и
-        «чёрные ящики» — свои блоки схемы (scheme_blocks).
+        «чёрные ящики» — свои блоки схемы (scheme_blocks);
+      * процесс без дорожек (в laneSet нет ни одной дорожки — пул без
+        дорожек): дорожек в DI нет, но пул свою рамку получает — она вокруг
+        содержимого с тем же полем POOL_PAD и шапкой POOL_HEADER (роль у
+        всех элементов одна — 1, см. role_of);
+      * пул не ниже своего имени: имя участника рисуется в шапке пула
+        (POOL_LABEL_LINES строк вдоль высоты пула, pool_name_extent) — не
+        помещается по высоте, пул растёт вниз (содержимое остаётся вверху:
+        поле POOL_PAD со всех сторон, центрирования по вертикали нет).
     Возвращает {id участника: {...}, lane_id: {...}} — ключи совпадают с
     bpmnElement фигур DI-слоя (generate_di_layer_xml).
     """
     pid = diagram.process_id if process_id is None else process_id
     lanes = diagram.lanes_by_process.get(pid, [])
-    if not lanes:
+    pool = diagram.pool_participant(pid)
+    if not lanes and pool is None:
         return {}
     roles = {}
     for it in items:
@@ -4118,10 +4157,13 @@ def pool_shapes(diagram, items, geom, process_id=None):
     for k in range(n - 1):
         bounds.append((bands[k][1] + bands[k + 1][0]) / 2.0)
     bounds.append(ys1 + POOL_PAD)
+    if pool is not None:                      # пул не ниже своего имени
+        need = pool_name_extent(diagram.participants[pool].get('name')) \
+            + 2 * POOL_PAD
+        bounds[-1] = max(bounds[-1], bounds[0] + need)
     lane_x = xs0 - POOL_PAD
     lane_w = (xs1 - xs0) + 2 * POOL_PAD
     out = {}
-    pool = diagram.pool_participant(pid)
     if pool is not None:
         out[pool] = {'x': lane_x - POOL_HEADER, 'y': bounds[0],
                      'w': lane_w + POOL_HEADER,

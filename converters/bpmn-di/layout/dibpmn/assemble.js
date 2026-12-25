@@ -2,14 +2,14 @@
 // `route_cross_message_flows`, `place_cross_message_labels`, `build_di_layer`.
 
 import {
-  BLACKBOX_H, POOL_GAP, POOL_HEADER, POOL_PAD,
+  BLACKBOX_H, CHAR_W, POOL_GAP, POOL_HEADER, POOL_LABEL_LINES, POOL_PAD,
 } from './constants.js';
 import { addStructureDi } from './convertDi.js';
 import { poolParticipant } from './diagram.js';
 import { contentBbox } from './frame.js';
 import { candidates, valid } from './step07Labels.js';
 import { messageRoute } from './step06MessageFlows.js';
-import { plateSize } from './textMetrics.js';
+import { plateSize, wrapWords } from './textMetrics.js';
 
 /** Прямоугольник в словарь `{ x, y, w, h }` со смещением (ox, oy). */
 export function rectDict(rect, ox = 0.0, oy = 0.0) {
@@ -17,14 +17,46 @@ export function rectDict(rect, ox = 0.0, oy = 0.0) {
 }
 
 /**
+ * Длина имени участника вдоль высоты пула (полоса шапки пула).
+ *
+ * Имя участника рисуется в шапке пула повёрнутым на четверть оборота:
+ * строки идут вдоль высоты пула, а поперёк шапки их помещается
+ * `POOL_LABEL_LINES` строк (`POOL_HEADER / LINE_H`). Имя набивается в это
+ * число строк жадно (слово не рвётся) при наименьшей ёмкости строки; длина —
+ * самая длинная строка по метрике подписей шага 7 (`CHAR_W`).
+ */
+export function poolNameExtent(name) {
+  const words = String(name === null || name === undefined ? '' : name)
+    .split(/\s+/).filter(Boolean);
+  if (!words.length) return 0.0;
+  let cap = Math.max(...words.map(word => word.length));
+  let lines = wrapWords(words, cap);
+  while (lines.length > POOL_LABEL_LINES) {
+    cap += 1;
+    lines = wrapWords(words, cap);
+  }
+  return Math.max(...lines.map(line => line.length)) * CHAR_W;
+}
+
+/**
  * Рамки пула и дорожек структуры по её финальной раскладке:
  * `Map(id пула/дорожки → { x, y, w, h })`. Содержимое отстоит от линий пула и
  * дорожек на `POOL_PAD`, границы дорожек — по середине зазора.
+ *
+ * Процесс без дорожек (в `laneSet` нет ни одной дорожки — пул без дорожек):
+ * дорожек в DI нет, но пул свою рамку получает — она вокруг содержимого с тем
+ * же полем `POOL_PAD` и шапкой `POOL_HEADER` (роль у всех элементов одна — 1).
+ *
+ * Пул не ниже своего имени: имя участника рисуется в шапке пула
+ * (`POOL_LABEL_LINES` строк вдоль высоты пула, `poolNameExtent`) — не
+ * помещается по высоте, пул растёт вниз (содержимое остаётся вверху: поле
+ * `POOL_PAD` со всех сторон, центрирования по вертикали нет).
  */
 export function poolShapes(diagram, items, geom, processId = null) {
   const pid = processId === null ? diagram.processes[0] : processId;
   const lanes = diagram.lanes_by_process.get(pid) || [];
-  if (!lanes.length) return new Map();
+  const pool = poolParticipant(diagram, pid);
+  if (!lanes.length && pool === null) return new Map();
   const roles = new Map();
   for (const it of items) {
     const b = geom.boxes.get(it.id);
@@ -62,10 +94,15 @@ export function poolShapes(diagram, items, geom, processId = null) {
     bounds.push((bands[k][1] + bands[k + 1][0]) / 2.0);
   }
   bounds.push(ys1 + POOL_PAD);
+  if (pool !== null) {                            // пул не ниже своего имени
+    const participant = diagram.participants.get(pool);
+    const need = poolNameExtent(participant && participant.name) + 2 * POOL_PAD;
+    bounds[bounds.length - 1] = Math.max(bounds[bounds.length - 1],
+      bounds[0] + need);
+  }
   const laneX = xs0 - POOL_PAD;
   const laneW = (xs1 - xs0) + 2 * POOL_PAD;
   const out = new Map();
-  const pool = poolParticipant(diagram, pid);
   if (pool !== null) {
     out.set(pool, {
       x: laneX - POOL_HEADER, y: bounds[0],
