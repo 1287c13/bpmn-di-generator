@@ -6,7 +6,8 @@
 viewer) + локальный мини-сервер (`webshots.start_server`), кадр снимается
 headless Chrome в окне 1500 × 2300 с `device-scale-factor=2`, затем
 обрезается по содержимому (поля — `PAD`). Примеры: исходник `N.bpmn` →
-`N.PNG`, результат `N-autolayout.bpmn` → `N-autolayout.PNG`.
+`N.PNG`, результат `N-autolayout.bpmn` → `N-autolayout.PNG`; примеры из
+экспорта ЯРБП: `examples/yarbp-N/yarbp-N.bpmn` → `yarbp-N.PNG` (N = 1…11).
 
 `--check` — не писать файлы, а только сверить размер полученного кадра с
 тем, что лежит в репозитории.
@@ -39,6 +40,9 @@ CASES = [
     ('2', '2.bpmn', '2.PNG'),
     ('2', '2-autolayout.bpmn', '2-autolayout.PNG'),
 ]
+# Примеры из экспорта ЯРБП (1..11): `examples/yarbp-N/yarbp-N.bpmn` → `yarbp-N.PNG`.
+CASES += [('yarbp-%d' % n, 'yarbp-%d.bpmn' % n, 'yarbp-%d.PNG' % n)
+          for n in range(1, 12)]
 
 
 def browser():
