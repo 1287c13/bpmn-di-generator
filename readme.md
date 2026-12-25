@@ -460,6 +460,7 @@ XML произволен). Шлюзы переназначаются: если �
 | `docs/images/example-1/` | архив прежней визуализации (пример 1, шаги 1, 3–8) |
 | `docs/step-07-labels.md` | отдельная дока шага 7 (подписи): размер плашки, кандидаты, рост ячейки |
 | `examples/1/`, `examples/2/` | примеры: исходник `N.bpmn`, результат `N-autolayout.bpmn` и его PNG; `2.bpmn` — наивный исходник (криво нарисованная схема), `2.PNG` — его рендер |
+| `examples/yarbp-1/` … `examples/yarbp-11/` | 11 схем из экспорта ЯРБП (`examples/yarbp_export_1798124545623.json`, файлы `1`..`11`): исходная разметка `yarbp-N.yarbp` и её рендер в BPMN XML конвертером ЯРБП `bpmn-di` — `yarbp-N.bpmn` |
 | `visualizer/` | генераторы иллюстраций: `step1_gif.py` … `step9_gif.py` (у каждого `--probe` — числа шага без рендера), `step2_drawings.py` — слайды шага 2; `bmlab/` — адаптер над `bpmn-di-generator.py` и рисование кадров, `bmlab/examples_png.py` — PNG примеров (`examples/*/*.PNG`) через `web/viewer.html`; `web/` — вьювер bpmn-js для скриншотов |
 | `skills/bpmn-autolayout-developer/` | рабочие материалы проекта: правила работы, бэклог (`BACKLOG.md`), архив хендоффа |
 | `converters/bpmn-di/` | **порт алгоритма на JS** для проекта yarbp: конвертер ЯРБП `bpmn-di` (`! как бпмн-ди`), готовый к копированию в `src/js/converters/bpmn-di/`; DI-слой берётся из конвертера `bpmn` yarbp, автораскладка — порт этого репозитория (`converters/bpmn-di/README.md`) |
@@ -532,6 +533,12 @@ XML произволен). Шлюзы переназначаются: если �
 итоговый DI-словарь порта сравнивается со словарём
 `BpmnLayoutGenerator.generate_di_layer` прототипа (допуск 1e-6). Подробности и
 отличия адаптера — в `converters/bpmn-di/README.md`.
+
+Примеры из экспорта ЯРБП — `examples/yarbp-1/` … `examples/yarbp-11/`:
+разметка (`yarbp-N.yarbp`, файлы `1`..`11` экспорта
+`examples/yarbp_export_*.json`) и её рендер в BPMN XML (`yarbp-N.bpmn`)
+конвертером `bpmn-di` проекта yarbp (`YarbpLexer` → `YarbpParser` →
+`YarbpBPMNConverter`; раскладка — порт этого репозитория).
 
 ## Планы развития
 
