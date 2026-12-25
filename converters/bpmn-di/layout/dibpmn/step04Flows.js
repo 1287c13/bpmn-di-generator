@@ -61,6 +61,12 @@ export function arrowType(diagram, src, tgt, flowId) {
  * Перебор — в порядке объявления связей; связи, конец которых не в структуре
  * (внутренние связи подпроцессов), пропускаются.
  *
+ * Пограничное событие стоит на границе хозяина (`attachBox`): его исходящая
+ * ветка выходит из низа события вниз и идёт вбок к цели (`bl` — цель правее
+ * события, `br` — левее). Если цель выше низа события, вбок от низа события к
+ * ней не прийти — вертикаль вверх разрезала бы событие и хозяина; такая ветка
+ * идёт обходом снизу (тип `bb`).
+ *
  * Возвращает `Map(flow_id → { id, kind, waypoints, label, name, type })`
  * в порядке объявления.
  */
@@ -83,7 +89,12 @@ export function routeSequenceFlows(diagram, grid, items, widths, heights) {
     if (src.attached) {
       const sb = boxes.get(src.id), tb = boxes.get(tgt.id);
       const right = (tb[0] + tb[2] / 2.0) >= (sb[0] + sb[2] / 2.0);
-      aType = right ? 'bl' : 'br';
+      // Цель выше низа события — из низа события вверх не пройти: круг
+      // события стоит на нижней стороне хозяина, и вертикаль вверх
+      // разрезала бы и событие, и хозяина. Такая ветка идёт обходом снизу
+      // (тип bb) — под своим хозяином, как обводная ветка шлюзов.
+      const above = (tb[1] + tb[3] / 2.0) < (sb[1] + sb[3]);
+      aType = above ? 'bb' : (right ? 'bl' : 'br');
     } else {
       aType = arrowType(diagram, src, tgt, fid);
     }
@@ -95,7 +106,11 @@ export function routeSequenceFlows(diagram, grid, items, widths, heights) {
     } else if (aType === 'rb' || aType === 'rt') {
       wps = [ first, [ last[0], first[1] ], last ];
     } else if (aType === 'bb') {
-      const lowerRow = Math.max(src.r, tgt.r);
+      // пограничное событие своей ячейки не занимает (едет с хозяином):
+      // его строка для обхода — строка хозяина
+      const host = src.attached;
+      const rSrc = (host && byId.has(host)) ? byId.get(host).r : src.r;
+      const lowerRow = Math.max(rSrc, tgt.r);
       const yBb = ys[lowerRow];                   // нижняя граница строки lower_row
       wps = [ first, [ first[0], yBb ], [ last[0], yBb ], last ];
     } else {                                      // rl, tt

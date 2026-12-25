@@ -1324,6 +1324,10 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
     Пограничное событие стоит на границе хозяина (`attach_box`): его
     исходящая ветка выходит из низа события вниз и идёт вбок к цели
     ('bl' — цель правее события, 'br' — левее) — как в исходных схемах.
+    Если цель выше низа события, вбок от низа события к ней не прийти —
+    вертикаль вверх разрезала бы событие и хозяина; такая ветка идёт
+    обходом снизу (тип 'bb': вниз до низа своей строки, вбок, вверх в низ
+    цели) — тем же типом, что обводная ветка шлюзов.
     """
     ext = []
     for it in items:
@@ -1343,7 +1347,12 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
             sb = boxes[src['id']]
             tb = boxes[tgt['id']]
             right = (tb[0] + tb[2] / 2.0) >= (sb[0] + sb[2] / 2.0)
-            a_type = 'bl' if right else 'br'
+            # Цель выше низа события — из низа события вверх не пройти: круг
+            # события стоит на нижней стороне хозяина, и вертикаль вверх
+            # разрезала бы и событие, и хозяина. Такая ветка идёт обходом
+            # снизу (тип bb) — под своим хозяином, как обводная ветка шлюзов.
+            above = (tb[1] + tb[3] / 2.0) < (sb[1] + sb[3])
+            a_type = 'bb' if above else ('bl' if right else 'br')
         else:
             a_type = arrow_type(diagram, src, tgt, fid)
         first = handle(boxes[src['id']], a_type[0])
@@ -1353,7 +1362,11 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
         elif a_type in ('rb', 'rt'):
             wps = [first, (last[0], first[1]), last]
         elif a_type == 'bb':
-            lower_row = max(src['r'], tgt['r'])
+            # пограничное событие своей ячейки не занимает (едет с хозяином):
+            # его строка для обхода — строка хозяина
+            host = src.get('attached')
+            r_src = by_id[host]['r'] if host in by_id else src['r']
+            lower_row = max(r_src, tgt['r'])
             y_bb = ys[lower_row]           # нижняя граница строки lower_row
             wps = [first, (first[0], y_bb), (last[0], y_bb), last]
         else:                              # rl, tt
