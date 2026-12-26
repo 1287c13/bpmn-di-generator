@@ -1634,8 +1634,14 @@ def resolve_artifacts(grid, items, widths, heights, flows, slots=None):
             art = pl['art']
             w, h = art['w'], art['h']
             x, y = pl['x'], pl['y']
-            # 1) сдвиг вдоль своей (нижней) полосы кольца
+            # 1) сдвиг вдоль своей (нижней) полосы кольца: свободный отрезок
+            # вне конфликтных зон (span), а если в нём места нет — до края
+            # полосы (GAP от края): тесной геометрии не бывает — артефакт
+            # уходит от линии, пока в полосе есть хоть какое-то место
+            # (ближайшее к текущему положение — первым)
             lo, hi = ring.span('b', w, h)
+            lo = min(lo, ring.x0 + ring.GAP)
+            hi = max(hi, ring.x0 + ring.w - ring.GAP - w)
             best = None
             if hi >= lo - 1e-9:
                 cands = {lo, hi}

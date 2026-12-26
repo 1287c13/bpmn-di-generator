@@ -373,8 +373,13 @@ export function resolveArtifacts(grid, items, widths, heights, flows, slots = nu
       const art = pl.art;
       const [ w, h ] = [ art.w, art.h ];
       const [ x, y ] = [ pl.x, pl.y ];
-      // 1) сдвиг вдоль своей (нижней) полосы кольца
-      const [ lo, hi ] = ring.span('b', w, h);
+      // 1) сдвиг вдоль своей (нижней) полосы кольца: свободный отрезок
+      // вне конфликтных зон (span), а если в нём места нет — до края
+      // полосы (GAP от края): тесной геометрии не бывает — артефакт
+      // уходит от линии, пока в полосе есть хоть какое-то место
+      let [ lo, hi ] = ring.span('b', w, h);
+      lo = Math.min(lo, ring.x0 + Ring.GAP);
+      hi = Math.max(hi, ring.x0 + ring.w - Ring.GAP - w);
       let best = null;
       if (hi >= lo - 1e-9) {
         const cands = new Set([ lo, hi ]);
