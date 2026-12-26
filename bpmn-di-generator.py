@@ -1704,6 +1704,68 @@ def _seg_hits_rect(p, q, rect, eps=EPS):
     return sx0 < x1 and sx1 > x0 and sy0 < y1 and sy1 > y0
 
 
+def _seg_hits_seg(p, q, r, s, eps=EPS):
+    """Осевые отрезки p–q и r–s пересекаются или накладываются.
+
+    Касание концом в конец (общая точка-порт) пересечением не считается:
+    пересечение/наложение — только по внутренним точкам отрезков.
+    """
+    h1 = abs(p[1] - q[1]) < eps
+    h2 = abs(r[1] - s[1]) < eps
+    if h1 and h2:
+        if abs(p[1] - r[1]) >= eps:
+            return False
+        a0, a1 = sorted((p[0], q[0]))
+        b0, b1 = sorted((r[0], s[0]))
+        return min(a1, b1) - max(a0, b0) > eps
+    if not h1 and not h2:
+        if abs(p[0] - r[0]) >= eps:
+            return False
+        a0, a1 = sorted((p[1], q[1]))
+        b0, b1 = sorted((r[1], s[1]))
+        return min(a1, b1) - max(a0, b0) > eps
+    if h1:
+        return (min(p[0], q[0]) + eps < r[0] < max(p[0], q[0]) - eps
+                and min(r[1], s[1]) + eps < p[1] < max(r[1], s[1]) - eps)
+    return (min(r[0], s[0]) + eps < p[0] < max(r[0], s[0]) - eps
+            and min(p[1], q[1]) + eps < r[1] < max(p[1], q[1]) - eps)
+
+
+def _flows_clash(a, b):
+    """Две стрелки сталкиваются: их отрезки пересекаются или накладываются.
+
+    Ствол — общий конец-порт (несколько веток из одного порта или в один
+    порт: первый выход шлюза вбок, остальные вниз и т.п.) — не столкновение.
+    """
+    wa, wb = a['waypoints'], b['waypoints']
+    for x in (wa[0], wa[-1]):
+        for y in (wb[0], wb[-1]):
+            if abs(x[0] - y[0]) < EPS and abs(x[1] - y[1]) < EPS:
+                return False
+    for p, q in zip(wa, wa[1:]):
+        for r, s in zip(wb, wb[1:]):
+            if _seg_hits_seg(p, q, r, s):
+                return True
+    return False
+
+
+def flows_clashes(flows):
+    """Число сталкивающихся пар стрелок структуры (`_flows_clash`).
+
+    Линии — коллайдеры: сжатие (шаг 5 поэлементно, шаг 8 полосами) не
+    увеличивает это число — сдвиг не растягивает стрелки сквозь чужие и не
+    сливает их в одну линию. Столкновения, унаследованные с шага 4 (ломаная
+    там выбрана по боксам), не запрет — их сжатие, где может, разводит.
+    """
+    fls = list(flows)
+    n = 0
+    for i in range(len(fls)):
+        for j in range(i + 1, len(fls)):
+            if _flows_clash(fls[i], fls[j]):
+                n += 1
+    return n
+
+
 def grid_flow_type(fd, pos):
     """Тип стрелки — заморожен с шага 4: сжатие не меняет геометрию стрелки.
 
@@ -1885,6 +1947,8 @@ def try_step(state, eid, axis):
 
     По вертикали элемент не выходит из своей дорожки (роли): выше верхней
     строки диапазона роли — нельзя (элемент не меняет дорожку).
+    Сдвиг не увеличивает число столкновений стрелок (линии — коллайдеры:
+    пересечение/наложение отрезков чужих стрелок; стволы не в счёт).
     Возвращает новое состояние (с пересчитанной сеткой), если после сдвига
     схема корректна, иначе None.
     """
@@ -1915,6 +1979,13 @@ def try_step(state, eid, axis):
     boxes, flows = derive_grid(nxt)
     if not valid_grid(nxt, boxes, flows):
         return None
+    base = state.get('clash')
+    if base is None:                   # число столкновений текущего состояния
+        base = flows_clashes(derive_grid(state)[1])
+    clash = flows_clashes(flows)
+    if clash > base:
+        return None                    # сдвиг добавил пересечений линий
+    nxt['clash'] = clash
     return nxt
 
 
@@ -3349,16 +3420,23 @@ def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
                labels_ok=None, attached=None):
     """Максимальный сдвиг |delta| ≤ lim (влево/вверх), при котором valid.
 
-    valid — геометрия корректна (valid_geo) И подписи размещаются
-    (labels_ok, если задан): сжатие не создаёт геометрию, в которой подписи
-    шага 7 не находят места. Сначала проверяется сам предел; если он ломает
-    геометрию — деление пополам. Возвращает (delta, причина отказа | None).
+    valid — геометрия корректна (valid_geo), подписи размещаются
+    (labels_ok, если задан) и число столкновений стрелок не растёт
+    (линии — коллайдеры: пересечение/наложение отрезков чужих стрелок;
+    стволы не в счёт): сжатие полос не создаёт геометрию, в которой подписи
+    шага 7 не находят места или стрелки идут сквозь/вдоль чужих. Сначала
+    проверяется сам предел; если он ломает геометрию — деление пополам.
+    Возвращает (delta, причина отказа | None).
     """
+    base = flows_clashes(derive_geo(fds, boxes))
+
     def ok(nb):
-        why = valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                        space, attached)
+        flows = derive_geo(fds, nb)
+        why = valid_geo(fds, nb, flows, art_rects(arts, nb), space, attached)
         if why is not None:
             return why
+        if flows_clashes(flows) > base:
+            return 'clash'
         if labels_ok is not None and not labels_ok(nb):
             return 'labels'
         return None

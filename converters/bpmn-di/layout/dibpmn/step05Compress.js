@@ -6,7 +6,7 @@ import {
   EPS, MIN_SIZE, VISUAL_INDENT,
 } from './constants.js';
 import {
-  rectsOverlap, segHitsRect, segOrient,
+  flowsClashes, rectsOverlap, segHitsRect, segOrient,
 } from './geometry.js';
 import { attachBox, offsets } from './grid.js';
 import { requiredCell } from './ring.js';
@@ -185,6 +185,8 @@ function recalc(sizes, pos, req, axis, changed) {
 /**
  * Пробный сдвиг элемента на одну колонку левее ('h') / строку выше ('v').
  * По вертикали элемент не выходит из своей дорожки (роли).
+ * Сдвиг не увеличивает число столкновений стрелок (линии — коллайдеры:
+ * пересечение/наложение отрезков чужих стрелок; стволы не в счёт).
  * Возвращает новое состояние, если схема после сдвига корректна, иначе null.
  */
 export function tryStep(state, eid, axis) {
@@ -212,6 +214,13 @@ export function tryStep(state, eid, axis) {
   }
   const [ boxes, flows ] = deriveGrid(nxt);
   if (!validGrid(nxt, boxes, flows)) return null;
+  let base = state.clash;
+  if (base === undefined) {                       // столкновения текущего состояния
+    base = flowsClashes(deriveGrid(state)[1]);
+  }
+  const clash = flowsClashes(flows);
+  if (clash > base) return null;                  // сдвиг добавил пересечений линий
+  nxt.clash = clash;
   return nxt;
 }
 

@@ -40,6 +40,78 @@ export function segOrient(p, q) {
   return 'd';
 }
 
+/**
+ * Осевые отрезки p–q и r–s пересекаются или накладываются.
+ * Касание концом в конец (общая точка-порт) пересечением не считается:
+ * пересечение/наложение — только по внутренним точкам отрезков.
+ */
+export function segHitsSeg(p, q, r, s, eps = EPS) {
+  const h1 = Math.abs(p[1] - q[1]) < eps;
+  const h2 = Math.abs(r[1] - s[1]) < eps;
+  if (h1 && h2) {
+    if (Math.abs(p[1] - r[1]) >= eps) return false;
+    const a0 = Math.min(p[0], q[0]), a1 = Math.max(p[0], q[0]);
+    const b0 = Math.min(r[0], s[0]), b1 = Math.max(r[0], s[0]);
+    return Math.min(a1, b1) - Math.max(a0, b0) > eps;
+  }
+  if (!h1 && !h2) {
+    if (Math.abs(p[0] - r[0]) >= eps) return false;
+    const a0 = Math.min(p[1], q[1]), a1 = Math.max(p[1], q[1]);
+    const b0 = Math.min(r[1], s[1]), b1 = Math.max(r[1], s[1]);
+    return Math.min(a1, b1) - Math.max(a0, b0) > eps;
+  }
+  if (h1) {
+    return Math.min(p[0], q[0]) + eps < r[0] &&
+           r[0] < Math.max(p[0], q[0]) - eps &&
+           Math.min(r[1], s[1]) + eps < p[1] &&
+           p[1] < Math.max(r[1], s[1]) - eps;
+  }
+  return Math.min(r[0], s[0]) + eps < p[0] &&
+         p[0] < Math.max(r[0], s[0]) - eps &&
+         Math.min(p[1], q[1]) + eps < r[1] &&
+         r[1] < Math.max(p[1], q[1]) - eps;
+}
+
+/**
+ * Две стрелки сталкиваются: их отрезки пересекаются или накладываются.
+ * Ствол — общий конец-порт (несколько веток из одного порта или в один
+ * порт: первый выход шлюза вбок, остальные вниз и т.п.) — не столкновение.
+ */
+export function flowsClash(a, b) {
+  const wa = a.waypoints, wb = b.waypoints;
+  for (const x of [ wa[0], wa[wa.length - 1] ]) {
+    for (const y of [ wb[0], wb[wb.length - 1] ]) {
+      if (Math.abs(x[0] - y[0]) < EPS && Math.abs(x[1] - y[1]) < EPS) {
+        return false;
+      }
+    }
+  }
+  for (let i = 0; i + 1 < wa.length; i += 1) {
+    for (let j = 0; j + 1 < wb.length; j += 1) {
+      if (segHitsSeg(wa[i], wa[i + 1], wb[j], wb[j + 1])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Число сталкивающихся пар стрелок структуры (`flowsClash`).
+ * Линии — коллайдеры: сжатие (шаг 5 поэлементно, шаг 8 полосами) не
+ * увеличивает это число — сдвиг не растягивает стрелки сквозь чужие и не
+ * сливает их в одну линию. Столкновения, унаследованные с шага 4 (ломаная
+ * там выбрана по боксам), не запрет — их сжатие, где может, разводит.
+ */
+export function flowsClashes(flows) {
+  const fls = [ ...flows ];
+  let n = 0;
+  for (let i = 0; i < fls.length; i += 1) {
+    for (let j = i + 1; j < fls.length; j += 1) {
+      if (flowsClash(fls[i], fls[j])) n += 1;
+    }
+  }
+  return n;
+}
+
 /** Расстояние между прямоугольником (x, y, w, h) и осевым отрезком p–q. */
 export function rectSegDist(rect, p, q) {
   const [ x, y, w, h ] = rect;

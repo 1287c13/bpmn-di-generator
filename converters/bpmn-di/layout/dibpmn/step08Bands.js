@@ -9,7 +9,7 @@ import {
   ARTIFACT_RING, EPS, EPS_SEG, MAX_PASSES, MAX_ROUNDS, LINE_BAND, SPACE,
 } from './constants.js';
 import {
-  rectDist, rectSegDist, rectsOverlap, segHitsRect, segOrient,
+  flowsClashes, rectDist, rectSegDist, rectsOverlap, segHitsRect, segOrient,
 } from './geometry.js';
 import { handle, zWaypoints } from './step04Flows.js';
 import {
@@ -234,15 +234,19 @@ export function shiftBoxes(boxes, ids, axis, delta) {
 
 /**
  * Максимальный сдвиг `|delta| ≤ lim` (влево/вверх), при котором геометрия
- * корректна (`validGeo`) и подписи размещаются (`labelsOk`). Сначала
- * проверяется сам предел; если он ломает геометрию — деление пополам.
+ * корректна (`validGeo`), подписи размещаются (`labelsOk`) и число
+ * столкновений стрелок не растёт (линии — коллайдеры: пересечение/наложение
+ * отрезков чужих стрелок; стволы не в счёт). Сначала проверяется сам предел;
+ * если он ломает геометрию — деление пополам.
  * Возвращает `[delta, причина отказа | null]`.
  */
 export function maxValid(fds, boxes, ids, axis, lim, arts = [], space = SPACE, labelsOk = null, attached = new Map()) {
+  const base = flowsClashes(deriveGeo(fds, boxes));
   const ok = (nb) => {
-    const why = validGeo(fds, nb, deriveGeo(fds, nb), artRects(arts, nb),
-      space, attached);
+    const flows = deriveGeo(fds, nb);
+    const why = validGeo(fds, nb, flows, artRects(arts, nb), space, attached);
     if (why !== null) return why;
+    if (flowsClashes(flows) > base) return 'clash';
     if (labelsOk !== null && !labelsOk(nb)) return 'labels';
     return null;
   };
