@@ -4012,34 +4012,6 @@ def _frag_free(boxes, ids, arts, space):
     return True
 
 
-def _resolve_place(cand, boxes, arts, roles, space):
-    """Координаты (x, y) кандидата событийного фрагмента по его якорям.
-
-    Якорь x — ('right', id): правый край чужого бокса плюс space;
-    ('left', id): левый край минус space и ширина фрагмента. Якорь y —
-    None (своё y фрагмента), ('below', id): низ чужого бокса плюс space;
-    ('above', id): верх минус space и высота фрагмента; ('band', None):
-    верх полосы своей роли. Координаты считаются по переданным `boxes` —
-    на скомпактированной геометрии цель переезжает вместе со своим якорем.
-    """
-    w, h = cand['w'], cand['h']
-    side, ref = cand['x_anchor']
-    b = boxes[ref]
-    x = b[0] + b[2] + space if side == 'right' else b[0] - space - w
-    ya = cand['y_anchor']
-    if ya is None:
-        y = cand['y0']                     # своё y фрагмента
-    elif ya[0] == 'below':
-        b = boxes[ya[1]]
-        y = b[1] + b[3] + space
-    elif ya[0] == 'above':
-        b = boxes[ya[1]]
-        y = b[1] - space - h
-    else:                                  # верх полосы своей роли
-        y = _role_band(boxes, arts, roles, cand['role'])[0]
-    return x, y
-
-
 def _place_ok(cand, boxes, x, y, fds, arts, roles, space, labels_ok,
               attached):
     """Место фрагмента в (x, y) корректно: полоса роли, створ, зазор,
@@ -4094,16 +4066,14 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
     x-диапазон вне своего прежнего; створ чужих элементов; зазор space до
     чужих боксов и габаритов артефактов; `valid_geo`; `labels_ok`).
 
-    Сам перенос здесь **не делается**: возвращается план — корень,
-    элементы, размеры, якоря края (x: чей бокс и с какой стороны; y: своё
-    положение фрагмента / край чужого бокса / верх полосы). По плану
-    `layout_structure` пересчитывает полосы без фрагмента и запускает
-    компакцию шага 8, а затем `apply_event_places` переносит фрагмент в
-    цель, пересчитанную по якорям уже на скомпактированной геометрии.
+    Место ищется по той геометрии, что передана: у событийного подпроцесса
+    поиск идёт дважды — по раскладке до компакции (фрагмент выводится из
+    своей колонки, `layout_structure`) и по скомпактированной (края чужих
+    боксов и полосы переехали — место ищется заново, по тем же правилам).
     Места нет — фрагмента в планах нет, он остаётся как есть.
 
-    Возвращает [{'frag', 'ids', 'w', 'h', 'role', 'y0', 'x', 'y',
-    'x_anchor', 'y_anchor'}] — по элементу на корень.
+    Возвращает [{'frag', 'ids', 'w', 'h', 'role', 'orig', 'x', 'y'}] — по
+    элементу на корень.
     """
     plans = []
     elems = [it['id'] for it in items]
@@ -4135,12 +4105,11 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
                          and abs(y - fy0) > EPS)
         ys = [(fy0, None)] + ys_rest
         chosen = None
-        for y, ya in ys:
-            for x, xa in xs:
+        for y, _ya in ys:
+            for x, _xa in xs:
                 cand = {'frag': root, 'ids': list(ids), 'w': w, 'h': h,
-                        'role': role, 'y0': fy0, 'x': x, 'y': y,
-                        'orig': (fx0, fy0, fx1, fy1),
-                        'x_anchor': xa, 'y_anchor': ya}
+                        'role': role, 'x': x, 'y': y,
+                        'orig': (fx0, fy0, fx1, fy1)}
                 if _place_ok(cand, boxes, x, y, fds, arts, roles, space,
                              labels_ok, attached):
                     chosen = cand
@@ -4154,14 +4123,11 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
 
 def apply_event_places(plans, boxes, fds, arts, roles, space=SPACE,
                        labels_ok=None, attached=None):
-    """Шаг 9: перенос событийных фрагментов в цель (по планам) — на той
-    геометрии, что получилась после компакции.
+    """Шаг 9: перенос событийных фрагментов в найденное место (по планам).
 
-    Цель пересчитывается по якорям плана (`_resolve_place`): край чужого
-    бокса, от которого отсчитывалось место, переехал вместе с полосами —
-    вместе с ним переезжает и цель. Место проверяется заново
-    (`_place_ok`); не прошло — фрагмент остаётся на месте (вызывающий
-    видит это по log и откатывает компакцию целиком).
+    Место берётся из плана (`x`, `y` — по той геометрии, на которой план
+    найден) и проверяется заново (`_place_ok`); не прошло — фрагмент
+    остаётся на месте (вызывающий видит это по log).
 
     Возвращает (boxes, log); log — [{'kind': 'event', 'frag', 'ids', 'dx',
     'dy', 'to', 'boxes'}].
@@ -4169,7 +4135,7 @@ def apply_event_places(plans, boxes, fds, arts, roles, space=SPACE,
     boxes = {k: list(v) for k, v in boxes.items()}
     log = []
     for cand in plans:
-        x, y = _resolve_place(cand, boxes, arts, roles, space)
+        x, y = cand['x'], cand['y']
         if not _place_ok(cand, boxes, x, y, fds, arts, roles, space,
                          labels_ok, attached):
             continue
@@ -4287,7 +4253,8 @@ def layout_structure(diagram, sp_id=None):
     # шаг 9: событийные подпроцессы — сначала ищем место (кандидата) по
     # текущей геометрии; затем фрагменты выводятся из своих полос (в
     # найденное место) и компакция сжимает освободившуюся колонку; после
-    # неё цель пересчитывается по якорям уже на скомпактированной геометрии
+    # неё место ищется заново по скомпактированной геометрии (края чужих
+    # боксов и полосы переехали — те же правила, другая геометрия)
     plans = find_event_places(
         diagram, items, fds, boxes_f, arts, roles_of, space=SPACE,
         labels_ok=labels_ok_frag, attached=attached_of)
@@ -4309,8 +4276,11 @@ def layout_structure(diagram, sp_id=None):
                 roles=roles_of, lane_gap=LANE_GAP,
                 labels_ok=labels_ok, attached=attached_of)
             got = align_gaps(got, cols_f, rows_f)
-            got2, log9e = apply_event_places(   # цель — по якорям на новой
-                plans, got, fds, arts, roles_of, space=SPACE,   # геометрии
+            plans = find_event_places(     # место — заново на скомпакти-
+                diagram, items, fds, got, arts, roles_of, space=SPACE,
+                labels_ok=labels_ok_frag, attached=attached_of)  # рованной
+            got2, log9e = apply_event_places(
+                plans, got, fds, arts, roles_of, space=SPACE,
                 labels_ok=labels_ok_frag, attached=attached_of)
             boxes_f = got2 if len(log9e) == len(plans) else got
         else:                              # не вышло — ни компакции, ни переноса

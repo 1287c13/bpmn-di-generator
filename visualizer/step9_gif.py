@@ -141,6 +141,9 @@ def build_states(diagram):
                 attached=attached)
             got = bands8.align_gaps(got, cols_f, rows_f)
             boxes_got = got
+            plans = model.find_event_places(   # место — заново по скомпакти-
+                diagram, items, fds, got, arts, roles, space=bands8.SPACE,
+                labels_ok=labels_ok_frag, attached=attached)  # рованной
             got2, log_ev = model.apply_event_places(
                 plans, got, fds, arts, roles, space=bands8.SPACE,
                 labels_ok=labels_ok_frag, attached=attached)

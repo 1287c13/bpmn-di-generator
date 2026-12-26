@@ -1,7 +1,7 @@
 // Шаг 9 порта: финальный сдвиг изолированных фрагментов — `link_catch_roots`,
 // `link_fragment`, `shift_isolated_fragments`, `event_subprocess_roots`,
-// `_frag_rects`, `_role_band`, `_frag_free`, `_resolve_place`, `_place_ok`,
-// `find_event_places`, `apply_event_places`.
+// `frag_rects`, `role_band`, `frag_free`, `place_ok`, `find_event_places`,
+// `apply_event_places`.
 
 import { EPS, SPACE } from './constants.js';
 import { rectDist } from './geometry.js';
@@ -148,28 +148,6 @@ export function fragFree(boxes, ids, arts, space) {
   return true;
 }
 
-/** Точка переноса кандидата: `[x, y]` по его якорям. */
-export function resolvePlace(cand, boxes, arts, roles, space) {
-  const w = cand.w, h = cand.h;
-  const [ side, ref ] = cand.x_anchor;
-  const b = boxes.get(ref);
-  const x = side === 'right' ? b[0] + b[2] + space : b[0] - space - w;
-  const ya = cand.y_anchor;
-  let y;
-  if (ya === null) {
-    y = cand.y0;                                  // своё y фрагмента
-  } else if (ya[0] === 'below') {
-    const bb = boxes.get(ya[1]);
-    y = bb[1] + bb[3] + space;
-  } else if (ya[0] === 'above') {
-    const bb = boxes.get(ya[1]);
-    y = bb[1] - space - h;
-  } else {
-    y = roleBand(boxes, arts, roles, cand.role)[0];   // верх полосы своей роли
-  }
-  return [ x, y ];
-}
-
 /**
  * Кандидат переноса годится: фрагмент в полосе своей дорожки, не на своём
  * прежнем месте, есть чужие элементы его дорожки по x, свободен от соседей,
@@ -233,9 +211,10 @@ function dedupeAnchors(items) {
 /**
  * Куда перенести изолированный событийный подпроцесс: перебор мест
  * «справа/слева от чужого бокса» × «ниже/выше/верх полосы своей дорожки»;
- * берётся первое, где перенос валиден (`placeOk`).
- * Возвращает список кандидатов-планов `[{ frag, ids, w, h, role, y0, x, y,
- * orig, x_anchor, y_anchor }]`.
+ * берётся первое, где перенос валиден (`placeOk`). Место ищется по той
+ * геометрии, что передана: у событийного подпроцесса поиск идёт дважды —
+ * до компакции (фрагмент выводится из своей колонки) и по скомпактированной.
+ * Возвращает список кандидатов-планов `[{ frag, ids, w, h, role, orig, x, y }]`.
  */
 export function findEventPlaces(diagram, items, fds, boxes, arts, roles, options = {}) {
   const space = options.space === undefined ? SPACE : options.space;
@@ -275,11 +254,11 @@ export function findEventPlaces(diagram, items, fds, boxes, arts, roles, options
     const ys = [ [ fy0, null ], ...ysRest ];
 
     let chosen = null;
-    for (const [ y, ya ] of ys) {
-      for (const [ x, xa ] of xs) {
+    for (const [ y ] of ys) {
+      for (const [ x ] of xs) {
         const cand = {
-          frag: root, ids: ids.slice(), w, h, role, y0: fy0, x, y,
-          orig: [ fx0, fy0, fx1, fy1 ], x_anchor: xa, y_anchor: ya,
+          frag: root, ids: ids.slice(), w, h, role, x, y,
+          orig: [ fx0, fy0, fx1, fy1 ],
         };
         if (placeOk(cand, boxes, x, y, fds, arts, roles, space, labelsOk, attached)) {
           chosen = cand;
@@ -294,8 +273,9 @@ export function findEventPlaces(diagram, items, fds, boxes, arts, roles, options
 }
 
 /**
- * Применить планы переноса событийных подпроцессов: точка берётся по якорям
- * (`resolvePlace`), переносится фрагмент целиком. Возвращает `[boxes, log]`.
+ * Применить планы переноса событийных подпроцессов: место берётся из плана
+ * (`x`, `y` — по той геометрии, на которой план найден) и проверяется заново
+ * (`placeOk`), переносится фрагмент целиком. Возвращает `[boxes, log]`.
  */
 export function applyEventPlaces(plans, boxes0, fds, arts, roles, options = {}) {
   const space = options.space === undefined ? SPACE : options.space;
@@ -306,7 +286,7 @@ export function applyEventPlaces(plans, boxes0, fds, arts, roles, options = {}) 
   for (const [ k, v ] of boxes0) boxes.set(k, [ v[0], v[1], v[2], v[3] ]);
   const log = [];
   for (const cand of plans) {
-    const [ x, y ] = resolvePlace(cand, boxes, arts, roles, space);
+    const x = cand.x, y = cand.y;
     if (!placeOk(cand, boxes, x, y, fds, arts, roles, space, labelsOk, attached)) {
       continue;
     }

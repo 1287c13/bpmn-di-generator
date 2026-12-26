@@ -102,6 +102,11 @@ export function layoutStructure(diagram, spId) {
         roles: rolesOf, laneGap: LANE_GAP, labelsOk, attached: attachedOf,
       });
       got = alignGaps(got, colsF, rowsF);
+      // место — заново по скомпактированной геометрии (края чужих боксов и
+      // полосы переехали — те же правила, другая геометрия)
+      plans = findEventPlaces(diagram, items, fds, got, arts, rolesOf, {
+        space: SPACE, labelsOk: labelsOkFrag, attached: attachedOf,
+      });
       const [ got2, log9e ] = applyEventPlaces(plans, got, fds, arts, rolesOf, {
         space: SPACE, labelsOk: labelsOkFrag, attached: attachedOf,
       });
