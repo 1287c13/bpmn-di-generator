@@ -1400,13 +1400,15 @@ def z_bend_x(side, first, last, src_id, tgt_id, boxes):
     вертикали (бокс, пересекающий её по y: его ближняя к источнику сторона)
     или до края цели. Выход направо — коридор вправо от правого края
     источника (до левого края цели), налево — влево от левого края.
-    None — коридора нет (край цели не дальше края источника).
+    Середина коридора — всегда, и когда коридор пуст (край цели не дальше
+    края источника): ломаная Z-типа остаётся трёхзвенной, а нулевое или
+    короткое звено отбрасывает кандидата (`route_ok`) и сдвиг (`valid_geo`:
+    колено не короче SPACE) — стрелка не вырождается в линию вдоль границы
+    своих элементов.
     """
     y0, y1 = sorted((first[1], last[1]))
     if side == 'r':
         lo, hi = first[0], last[0]
-        if hi <= lo + EPS:
-            return None
         for bid, b in boxes.items():
             if bid == src_id or bid == tgt_id:
                 continue
@@ -1415,8 +1417,6 @@ def z_bend_x(side, first, last, src_id, tgt_id, boxes):
                 hi = b[0]
     else:                                     # 'l'
         lo, hi = last[0], first[0]
-        if hi <= lo + EPS:
-            return None
         for bid, b in boxes.items():
             if bid == src_id or bid == tgt_id:
                 continue
@@ -1430,22 +1430,17 @@ def z_waypoints(fd, t, boxes):
     """Ломаная Z-стрелки: тип `t` — выход (r/l), вход, 'z' (лишнее звено).
 
     Выход из бокового джойнта, вертикаль по середине свободного коридора,
-    вход в тот же джойнт цели: [first, (X, y_first), (X, y_last), last];
-    нулевые отрезки убираются (как в grid_waypoints).
+    вход в тот же джойнт цели: [first, (X, y_first), (X, y_last), last].
+    Звенья не убираются (в отличие от L-ломаных): пустой или узкий коридор
+    даёт нулевое/короткое звено, и геометрия невалидна (колено короче
+    SPACE) — стрелка остаётся трёхзвенной и не вырождается в линию вдоль
+    границы своих элементов.
     """
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
     last = handle(tgt, t[1])
     x = z_bend_x(t[0], first, last, fd['src'], fd['tgt'], boxes)
-    wps = [first, last] if x is None \
-        else [first, (x, first[1]), (x, last[1]), last]
-    out = [wps[0]]
-    for p in wps[1:]:
-        if abs(p[0] - out[-1][0]) < EPS_SEG \
-                and abs(p[1] - out[-1][1]) < EPS_SEG:
-            continue
-        out.append(p)
-    return out
+    return [first, (x, first[1]), (x, last[1]), last]
 
 
 def route_ok(fd, wps, boxes, attached=None):
@@ -1803,7 +1798,8 @@ def grid_waypoints(fd, t, boxes, ys, pos):
     Z-тип (A15, ...+'z') — своя ломаная (`z_waypoints`): выход из бокового
     джойнта, вертикаль по середине свободного коридора, вход в джойнт.
     Нулевые отрезки (совпавшие соседние точки) убираются: если последний
-    отрезок стал равен нулю — он просто исчезает.
+    отрезок стал равен нулю — он просто исчезает. У Z-типа звенья не
+    убираются: пустой коридор — невалидная геометрия (колено).
     """
     if t.endswith('z'):
         return z_waypoints(fd, t, boxes)

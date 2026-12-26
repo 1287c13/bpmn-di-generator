@@ -3,7 +3,7 @@
 // `resolve_artifacts` исходника.
 
 import {
-  ARTIFACT_GAP, ARTIFACT_RING, EPS, EPS_SEG, SPACE, VISUAL_INDENT,
+  ARTIFACT_GAP, ARTIFACT_RING, EPS, SPACE, VISUAL_INDENT,
 } from './constants.js';
 import {
   rectSegDist, rectsOverlap, segCrossesRect, segHitsRect, segOrient,
@@ -142,7 +142,11 @@ export function routeSequenceFlows(diagram, grid, items, widths, heights) {
  * вертикали (бокс, пересекающий её по y: его ближняя к источнику сторона)
  * или до края цели. Выход направо — коридор вправо от правого края
  * источника (до левого края цели), налево — влево от левого края.
- * `null` — коридора нет (край цели не дальше края источника).
+ * Середина коридора — всегда, и когда коридор пуст (край цели не дальше
+ * края источника): ломаная Z-типа остаётся трёхзвенной, а нулевое или
+ * короткое звено отбрасывает кандидата (`routeOk`) и сдвиг (`validGeo`:
+ * колено не короче `SPACE`) — стрелка не вырождается в линию вдоль
+ * границы своих элементов.
  */
 export function zBendX(side, first, last, srcId, tgtId, boxes) {
   const y0 = Math.min(first[1], last[1]);
@@ -151,7 +155,6 @@ export function zBendX(side, first, last, srcId, tgtId, boxes) {
   if (side === 'r') {
     lo = first[0];
     hi = last[0];
-    if (hi <= lo + EPS) return null;
     for (const [ bid, b ] of boxes) {
       if (bid === srcId || bid === tgtId) continue;
       if (b[1] + EPS < y1 && b[1] + b[3] > y0 + EPS &&
@@ -162,7 +165,6 @@ export function zBendX(side, first, last, srcId, tgtId, boxes) {
   } else {                                        // 'l'
     lo = last[0];
     hi = first[0];
-    if (hi <= lo + EPS) return null;
     for (const [ bid, b ] of boxes) {
       if (bid === srcId || bid === tgtId) continue;
       if (b[1] + EPS < y1 && b[1] + b[3] > y0 + EPS &&
@@ -177,26 +179,18 @@ export function zBendX(side, first, last, srcId, tgtId, boxes) {
 /**
  * A15: ломаная Z-стрелки: тип `t` — выход (r/l), вход, 'z' (лишнее звено).
  * Выход из бокового джойнта, вертикаль по середине свободного коридора,
- * вход в тот же джойнт цели: `[first, (X, y_first), (X, y_last), last]`;
- * нулевые отрезки убираются (как в `gridWaypoints`).
+ * вход в тот же джойнт цели: `[first, (X, y_first), (X, y_last), last]`.
+ * Звенья не убираются (в отличие от L-ломаных): пустой или узкий коридор
+ * даёт нулевое/короткое звено, и геометрия невалидна (колено короче
+ * `SPACE`) — стрелка остаётся трёхзвенной и не вырождается в линию вдоль
+ * границы своих элементов.
  */
 export function zWaypoints(fd, t, boxes) {
   const src = boxes.get(fd.src), tgt = boxes.get(fd.tgt);
   const first = handle(src, t[0]);
   const last = handle(tgt, t[1]);
   const x = zBendX(t[0], first, last, fd.src, fd.tgt, boxes);
-  const wps = x === null ? [ first, last ]
-    : [ first, [ x, first[1] ], [ x, last[1] ], last ];
-  const out = [ wps[0] ];
-  for (const p of wps.slice(1)) {
-    const prev = out[out.length - 1];
-    if (Math.abs(p[0] - prev[0]) < EPS_SEG &&
-        Math.abs(p[1] - prev[1]) < EPS_SEG) {
-      continue;
-    }
-    out.push(p);
-  }
-  return out;
+  return [ first, [ x, first[1] ], [ x, last[1] ], last ];
 }
 
 /**
