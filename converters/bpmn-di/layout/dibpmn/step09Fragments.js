@@ -177,8 +177,8 @@ export function placeOk(cand, boxes, x, y, fds, arts, roles, space, labelsOk, at
     nb.get(i)[1] += y - fy0;
   }
   if (!fragFree(nb, ids, arts, space)) return false;
-  if (validGeo(fds, nb, deriveGeo(fds, nb), artRects(arts, nb),
-    space, attached) !== null) return false;
+  if (validGeo(fds, nb, deriveGeo(fds, nb, artRects(arts, nb)),
+    artRects(arts, nb), space, attached) !== null) return false;
   if (labelsOk !== null && !labelsOk(nb)) return false;
   return true;
 }

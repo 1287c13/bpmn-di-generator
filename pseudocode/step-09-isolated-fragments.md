@@ -120,8 +120,8 @@ shift_isolated_fragments(diagram, items, fds, boxes, arts, space, labels_ok,
 
 ```text
 после сдвига (geometry_geo, как шаг 8):
-    линии тока        := derive_geo(fds, boxes_new)
     артефакты         := едут со своими элементами (move_artifacts)
+    линии тока        := derive_geo(fds, boxes_new, габариты артефактов)
     потоки сообщений  := route_message_flows(diagram, boxes_new)   # шаг 6
     ассоциации        := association_lines(diagram, boxes_new, ...) # шаг 6
     подписи           := place_labels_geo(...)                      # шаг 7

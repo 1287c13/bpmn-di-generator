@@ -34,10 +34,14 @@ export function flowTypeGeo(fd, boxes) {
 /**
  * Ломаная типа `t` по боксам (формулы A8–A9); нулевые отрезки убираются.
  * Z-тип (A15, ...+'z') — своя ломаная (`zWaypoints`).
- * `bb` — горизонталь под всеми, кого ветка обходит, с запасом
- * `max(LINE_BAND + ARTIFACT_RING, SPACE)`.
+ * `bb` — горизонталь под всеми, кого ветка обходит: под боксами и
+ * габаритами артефактов (`arts`: `[[хозяин, [x, y, w, h]], …]`), что
+ * пересекают её по x и стоят выше линии обхода (`top < y`), — с запасом
+ * `max(LINE_BAND + ARTIFACT_RING, SPACE)`; кто ниже общего низа концов, но
+ * на пути линии (артефакт в кольце под задачей), — тоже в створе: линия
+ * уходит и под него, пока не станет ниже всех.
  */
-export function waypointsGeo(fd, t, boxes) {
+export function waypointsGeo(fd, t, boxes, arts = []) {
   if (t.endsWith('z')) return zWaypoints(fd, t, boxes);
   const src = boxes.get(fd.src), tgt = boxes.get(fd.tgt);
   const first = handle(src, t[0]);
@@ -51,14 +55,24 @@ export function waypointsGeo(fd, t, boxes) {
     const gwBottom = Math.max(src[1] + src[3], tgt[1] + tgt[3]);
     const x0 = Math.min(first[0], last[0]);
     const x1 = Math.max(first[0], last[0]);
-    let bot = gwBottom;
-    for (const [ id, other ] of boxes) {
-      if (id === fd.src || id === fd.tgt) continue;
-      if (other[0] < x1 && other[0] + other[2] > x0 && other[1] < gwBottom) {
-        bot = Math.max(bot, other[1] + other[3]);
+    const reserve = Math.max(LINE_BAND + ARTIFACT_RING, SPACE);
+    let yb = gwBottom + reserve;
+    for (;;) {                        // под всеми, кто в створе и выше линии
+      let bot = gwBottom;             // боксы и габариты артефактов
+      for (const [ id, other ] of boxes) {
+        if (id === fd.src || id === fd.tgt) continue;
+        if (other[0] < x1 && other[0] + other[2] > x0 && other[1] < yb) {
+          bot = Math.max(bot, other[1] + other[3]);
+        }
       }
+      for (const [ , rect ] of arts) {
+        if (rect[0] < x1 && rect[0] + rect[2] > x0 && rect[1] < yb) {
+          bot = Math.max(bot, rect[1] + rect[3]);
+        }
+      }
+      if (bot + reserve <= yb + EPS) break;
+      yb = bot + reserve;
     }
-    const yb = bot + Math.max(LINE_BAND + ARTIFACT_RING, SPACE);
     wps = [ first, [ first[0], yb ], [ last[0], yb ], last ];
   } else {
     wps = [ first, last ];
@@ -74,13 +88,17 @@ export function waypointsGeo(fd, t, boxes) {
   return out;
 }
 
-/** Линии тока по чистым координатам: `[{ id, kind, waypoints, name, type }]`. */
-export function deriveGeo(fds, boxes) {
+/**
+ * Линии тока по чистым координатам: `[{ id, kind, waypoints, name, type }]`.
+ * `arts` — габариты артефактов `[[хозяин, [x, y, w, h]], …]` (как `artRects`):
+ * обводная ветка `bb` идёт под ними, как под боксами.
+ */
+export function deriveGeo(fds, boxes, arts = []) {
   const out = [];
   for (const fd of fds) {
     const t = flowTypeGeo(fd, boxes);
     out.push({
-      id: fd.id, kind: 'sequence', waypoints: waypointsGeo(fd, t, boxes),
+      id: fd.id, kind: 'sequence', waypoints: waypointsGeo(fd, t, boxes, arts),
       name: fd.name || '', type: t,
     });
   }
@@ -108,6 +126,20 @@ export function artRects(arts, boxes) {
   for (const [ host, rel ] of arts) {
     const b = boxes.get(host);
     out.push([ host, [ b[0] + rel[0], b[1] + rel[1], rel[2], rel[3] ] ]);
+  }
+  return out;
+}
+
+/**
+ * Габариты артефактов по их местам (`moveArtifacts`): `[[host, [x, y, w, h]], …]`
+ * — тот же формат, что у `artRects`, для `deriveGeo`.
+ */
+export function placeRects(places) {
+  const out = [];
+  for (const [ host, pls ] of places) {
+    for (const pl of pls) {
+      out.push([ host, [ pl.x, pl.y, pl.art.w, pl.art.h ] ]);
+    }
   }
   return out;
 }
@@ -241,9 +273,9 @@ export function shiftBoxes(boxes, ids, axis, delta) {
  * Возвращает `[delta, причина отказа | null]`.
  */
 export function maxValid(fds, boxes, ids, axis, lim, arts = [], space = SPACE, labelsOk = null, attached = new Map()) {
-  const base = flowsClashes(deriveGeo(fds, boxes));
+  const base = flowsClashes(deriveGeo(fds, boxes, artRects(arts, boxes)));
   const ok = (nb) => {
-    const flows = deriveGeo(fds, nb);
+    const flows = deriveGeo(fds, nb, artRects(arts, nb));
     const why = validGeo(fds, nb, flows, artRects(arts, nb), space, attached);
     if (why !== null) return why;
     if (flowsClashes(flows) > base) return 'clash';
@@ -545,8 +577,8 @@ export function labelsPlaceable(diagram, items, fds, boxes, places0, boxes0, opt
   const kinds = options.kinds || null;
   const lines = options.lines !== false;
   try {
-    const flows = deriveGeo(fds, boxes);
     const places = moveArtifacts(places0, boxes0, boxes);
+    const flows = deriveGeo(fds, boxes, placeRects(places));
     let msg = [], assoc = [];
     if (lines) {
       msg = routeMessageFlows(diagram, boxes);
@@ -574,8 +606,8 @@ export function geometryGeo(diagram, items, fds, boxes0, places0, baseBoxes, col
   for (const [ k, v ] of boxes0) boxes.set(k, [ v[0], v[1], v[2], v[3] ]);
   const granted = new Map();
   for (let pass = 0; pass < maxPasses; pass += 1) {
-    const flows = deriveGeo(fds, boxes);
     const places = moveArtifacts(places0, baseBoxes, boxes);
+    const flows = deriveGeo(fds, boxes, placeRects(places));
     const msg = routeMessageFlows(diagram, boxes);
     const assoc = associationLines(diagram, boxes, places, {
       avoid: msg.map(f => f.waypoints),

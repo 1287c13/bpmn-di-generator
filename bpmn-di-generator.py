@@ -3189,17 +3189,20 @@ def flow_type_geo(fd, boxes):
     return t
 
 
-def waypoints_geo(fd, t, boxes):
+def waypoints_geo(fd, t, boxes, arts=()):
     """Ломаная типа t по боксам (формулы A8–A9); нулевые отрезки убираются.
 
     Z-тип (A15, ...+'z') — своя ломаная (`z_waypoints`): выход из бокового
     джойнта, вертикаль по середине свободного коридора, вход в джойнт.
     bb (обводная ветка между шлюзами): горизонталь идёт под всеми, кого
-    ветка обходит, — под боксами, что пересекают её по x и стоят выше
-    общего низа концов (задача между шлюзами и т.п.), — с запасом вниз
-    max(LINE_BAND + ARTIFACT_RING, SPACE) от самого нижнего: резерв
-    ячейки, но не меньше клиренса шага 8 (линия не ближе SPACE к чужому
-    боксу — иначе геометрия невалидна и сжатие полос не идёт).
+    ветка обходит, — под боксами и габаритами артефактов (arts: [(хозяин,
+    (x, y, w, h))]), что пересекают её по x и стоят выше линии обхода
+    (top < y), — с запасом вниз max(LINE_BAND + ARTIFACT_RING, SPACE) от
+    самого нижнего: резерв ячейки, но не меньше клиренса шага 8 (линия не
+    ближе SPACE к чужому боксу и габариту артефакта — иначе геометрия
+    невалидна и сжатие полос не идёт). Кто стоит ниже общего низа концов,
+    но на пути линии (артефакт в кольце под задачей), — тоже в створе:
+    линия уходит и под него, пока не станет ниже всех.
     """
     if t.endswith('z'):
         return z_waypoints(fd, t, boxes)
@@ -3213,14 +3216,23 @@ def waypoints_geo(fd, t, boxes):
     elif t == 'bb':
         gw_bottom = max(src[1] + src[3], tgt[1] + tgt[3])
         x0, x1 = sorted((first[0], last[0]))
-        bot = gw_bottom
-        for other in boxes.values():
-            if other is src or other is tgt:
-                continue
-            if other[0] < x1 and other[0] + other[2] > x0 \
-                    and other[1] < gw_bottom:
-                bot = max(bot, other[1] + other[3])
-        yb = bot + max(LINE_BAND + ARTIFACT_RING, SPACE)
+        reserve = max(LINE_BAND + ARTIFACT_RING, SPACE)
+        yb = gw_bottom + reserve
+        while True:                       # под всеми, кто в створе и выше
+            bot = gw_bottom               # линии: боксы и габариты артефактов
+            for other in boxes.values():
+                if other is src or other is tgt:
+                    continue
+                if other[0] < x1 and other[0] + other[2] > x0 \
+                        and other[1] < yb:
+                    bot = max(bot, other[1] + other[3])
+            for _host, rect in arts:
+                if rect[0] < x1 and rect[0] + rect[2] > x0 \
+                        and rect[1] < yb:
+                    bot = max(bot, rect[1] + rect[3])
+            if bot + reserve <= yb + EPS:
+                break
+            yb = bot + reserve
         wps = [first, (first[0], yb), (last[0], yb), last]
     else:
         wps = [first, last]
@@ -3233,16 +3245,18 @@ def waypoints_geo(fd, t, boxes):
     return out
 
 
-def derive_geo(fds, boxes):
+def derive_geo(fds, boxes, arts=()):
     """Линии тока по чистым координатам: [{id, kind, waypoints, name, type}].
 
     fds — flow_defs состояния шага 5 (порядок XML; входы лестницы gw_*/first_*).
+    arts — габариты артефактов [(хозяин, (x, y, w, h))] (как `art_rects`):
+    обводная ветка `bb` идёт под ними, как под боксами.
     """
     out = []
     for fd in fds:
         t = flow_type_geo(fd, boxes)
         out.append({'id': fd['id'], 'kind': 'sequence',
-                    'waypoints': waypoints_geo(fd, t, boxes),
+                    'waypoints': waypoints_geo(fd, t, boxes, arts),
                     'name': fd.get('name', ''), 'type': t})
     return out
 
@@ -3291,6 +3305,16 @@ def art_rects(arts, boxes):
         b = boxes[host]
         out.append((host, (b[0] + dx, b[1] + dy, w, h)))
     return out
+
+
+def place_rects(places):
+    """Габариты артефактов по их местам: [(host, (x, y, w, h))].
+
+    places — {id элемента: [{'art', 'x', 'y'}]} (move_artifacts шага 6–8);
+    тот же формат габаритов, что у `art_rects`, — для `derive_geo`.
+    """
+    return [(host, (pl['x'], pl['y'], pl['art']['w'], pl['art']['h']))
+            for host, pls in places.items() for pl in pls]
 
 
 def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
@@ -3430,10 +3454,10 @@ def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
     проверяется сам предел; если он ломает геометрию — деление пополам.
     Возвращает (delta, причина отказа | None).
     """
-    base = flows_clashes(derive_geo(fds, boxes))
+    base = flows_clashes(derive_geo(fds, boxes, art_rects(arts, boxes)))
 
     def ok(nb):
-        flows = derive_geo(fds, nb)
+        flows = derive_geo(fds, nb, art_rects(arts, nb))
         why = valid_geo(fds, nb, flows, art_rects(arts, nb), space, attached)
         if why is not None:
             return why
@@ -3788,8 +3812,8 @@ def _labels_placeable(diagram, items, fds, boxes, places0, boxes0,
     """
     try:
         bt = {k: tuple(v) for k, v in boxes.items()}
-        flows = derive_geo(fds, boxes)
         places = move_artifacts(places0, boxes0, boxes)
+        flows = derive_geo(fds, boxes, place_rects(places))
         if lines:
             msg = route_message_flows(diagram, bt)
             assoc = association_lines(diagram, bt, places,
@@ -3821,8 +3845,8 @@ def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
     granted = {}
     for _ in range(max_passes):
         bt = {k: tuple(v) for k, v in boxes.items()}
-        flows = derive_geo(fds, boxes)
         places = move_artifacts(places0, boxes0, boxes)
+        flows = derive_geo(fds, boxes, place_rects(places))
         msg = route_message_flows(diagram, bt)
         assoc = association_lines(diagram, bt, places,
                                   avoid=[f['waypoints'] for f in msg],
@@ -4031,8 +4055,8 @@ def _place_ok(cand, boxes, x, y, fds, arts, roles, space, labels_ok,
         nb[i][1] += y - fy0
     if not _frag_free(nb, ids, arts, space):
         return False
-    if valid_geo(fds, nb, derive_geo(fds, nb), art_rects(arts, nb),
-                 space, attached) is not None:
+    if valid_geo(fds, nb, derive_geo(fds, nb, art_rects(arts, nb)),
+                 art_rects(arts, nb), space, attached) is not None:
         return False
     if labels_ok is not None and not labels_ok(nb):
         return False
