@@ -1,8 +1,9 @@
 // Шаг 8 порта: полосные сжатия — `flow_type_geo`, `waypoints_geo`,
 // `derive_geo`, `artifact_offsets`, `art_rects`, `valid_geo`, `capture`,
-// `shift_limit`, `_shift_boxes`, `_max_valid`, `_lane_limit`, `compact`,
-// `_bands_gap`, `align_gaps`, `move_artifacts`, `label_geo`, `LabelNoPlace`,
-// `place_labels_geo`, `_band_span`, `_band_of_point`, `_grow_label_band`,
+// `shift_limit`, `_shift_boxes`, `_max_valid`, `lane_bands`, `lane_gap_ok`,
+// `_lane_limit`, `compact`, `_bands_gap`, `align_gaps`, `move_artifacts`,
+// `label_geo`, `LabelNoPlace`, `place_labels_geo`, `_band_span`,
+// `_band_of_point`, `_grow_label_band`, `_place_labels_at`,
 // `_labels_placeable`, `geometry_geo`.
 
 import {
@@ -297,16 +298,76 @@ export function maxValid(fds, boxes, ids, axis, lim, arts = [], space = SPACE, l
 }
 
 /**
+ * Диапазоны содержимого дорожек (ролей) по вертикали: `Map(роль → [top, bottom])`.
+ * Содержимое дорожки — то, что видно на схеме: боксы элементов, габариты их
+ * артефактов и подписи элементов (`labels` — записи `placeLabelsGeo`). Та же
+ * полоса роли, что у `poolShapes`: граница соседних дорожек — середина зазора.
+ */
+export function laneBands(items, boxes, places, labels) {
+  const bands = new Map();
+  for (const it of items) {
+    const b = boxes.get(it.id);
+    if (!b) continue;
+    if (!bands.has(it.role)) bands.set(it.role, [ b[1], b[1] + b[3] ]);
+    const band = bands.get(it.role);
+    band[0] = Math.min(band[0], b[1]);
+    band[1] = Math.max(band[1], b[1] + b[3]);
+    for (const pl of places.get(it.id) || []) {
+      band[0] = Math.min(band[0], pl.y);
+      band[1] = Math.max(band[1], pl.y + pl.art.h);
+    }
+  }
+  const roleOf = new Map(items.map(it => [ it.id, it.role ]));
+  for (const lab of labels) {                     // подписи элементов — в дорожку
+    if (lab.kind !== 'element' || !roleOf.has(lab.id)) continue;
+    const band = bands.get(roleOf.get(lab.id));
+    if (!band) continue;
+    const r = lab.rect;
+    band[0] = Math.min(band[0], r[1]);
+    band[1] = Math.max(band[1], r[1] + r[3]);
+  }
+  return bands;
+}
+
+/**
+ * Зазор между содержимым дорожек не меньше `laneGap` (`LANE_GAP`): то же
+ * правило, что у `laneLimit` — дорожка с большей ролью не ближе `laneGap` к
+ * низу содержимого дорожек с меньшим номером роли (боксы, габариты артефактов
+ * и подписи элементов, `laneBands`). Тогда линия-разделитель дорожек (середина
+ * зазора) отстоит от содержимого не меньше чем на `POOL_PAD` и не пересекает
+ * ни форму, ни подпись.
+ */
+export function laneGapOk(items, boxes, places, labels, laneGap) {
+  const bands = laneBands(items, boxes, places, labels);
+  let bottom = null;
+  for (const role of [ ...bands.keys() ].sort((a, b) => a - b)) {
+    const band = bands.get(role);
+    if (bottom !== null && band[0] - bottom < laneGap - EPS) return false;
+    bottom = bottom === null ? band[1] : Math.max(bottom, band[1]);
+  }
+  return true;
+}
+
+/**
  * Предел подъёма полосы по дорожкам: не заходить в дорожки выше — полоса
  * поднимается не выше, чем на `laneGap` от низа содержимого дорожек с меньшим
- * номером роли. `null` — дорожек выше нет.
+ * номером роли: содержимое — боксы, габариты их артефактов и подписи элементов
+ * (`labels` — записи `placeLabelsGeo` на этой геометрии, как в `laneBands`).
+ * `null` — дорожек выше нет.
  */
-export function laneLimit(boxes, ids, arts, roles, laneGap) {
+export function laneLimit(boxes, ids, arts, roles, laneGap, labels = null) {
   const role = roles.get(ids[0]);
   const rects = artRects(arts, boxes);
+  const labRects = new Map();
+  for (const lab of labels || []) {
+    if (lab.kind === 'element') labRects.set(lab.id, lab.rect);
+  }
   let top = Math.min(...ids.map(i => boxes.get(i)[1]));
   for (const [ host, r ] of rects) {
     if (ids.includes(host)) top = Math.min(top, r[1]);
+  }
+  for (const eid of ids) {
+    if (labRects.has(eid)) top = Math.min(top, labRects.get(eid)[1]);
   }
   let bottom = null;
   for (const [ eid, rl ] of roles) {
@@ -315,6 +376,9 @@ export function laneLimit(boxes, ids, arts, roles, laneGap) {
     let val = b[1] + b[3];
     for (const [ host, r ] of rects) {
       if (host === eid) val = Math.max(val, r[1] + r[3]);
+    }
+    if (labRects.has(eid)) {
+      val = Math.max(val, labRects.get(eid)[1] + labRects.get(eid)[3]);
     }
     bottom = bottom === null ? val : Math.max(bottom, val);
   }
@@ -327,6 +391,14 @@ export function laneLimit(boxes, ids, arts, roles, laneGap) {
  * полоса сдвигается влево) до стабилизации, затем вертикальный (строки
  * сверху вниз, полоса вверх) до стабилизации; внешний цикл — пока пара
  * проходов даёт сдвиги. Возвращает `[boxes, log]`.
+ *
+ * `options.roles` — `Map(id → роль)` (дорожка элемента), `options.laneGap` —
+ * мин. зазор между содержимым соседних дорожек: вертикальный проход не
+ * поднимает полосу выше, чем на `laneGap` от низа содержимого дорожек с
+ * меньшим номером роли (`laneLimit`). Содержимое дорожки — боксы, габариты
+ * артефактов и подписи элементов: `options.laneLabels(boxes)` отдаёт подписи
+ * элементов на этой геометрии (как `placeLabelsGeo`; `null` — подписи не
+ * учитываются, только боксы и артефакты).
  */
 export function compact(fds, boxes0, cols, rows, arts = [], options = {}) {
   const space = options.space === undefined ? SPACE : options.space;
@@ -335,11 +407,13 @@ export function compact(fds, boxes0, cols, rows, arts = [], options = {}) {
   const laneGap = options.laneGap === undefined ? 0.0 : options.laneGap;
   const labelsOk = options.labelsOk || null;
   const attached = options.attached || new Map();
+  const laneLabels = options.laneLabels || null;
 
   let boxes = new Map();
   for (const [ k, v ] of boxes0) boxes.set(k, [ v[0], v[1], v[2], v[3] ]);
   const log = [];
   let rnd = 0;
+  let cachedBox = null, cachedLabels = null;
   while (rnd < maxRounds) {
     rnd += 1;
     const n0 = log.length;
@@ -363,8 +437,16 @@ export function compact(fds, boxes0, cols, rows, arts = [], options = {}) {
       for (const k of [ ...rows.keys() ].sort((a, b) => a - b)) {
         const ids = rows.get(k);
         let lim = shiftLimit(boxes, ids, 1, space);
-        if (roles !== null) {
-          const laneLim = laneLimit(boxes, ids, arts, roles, laneGap);
+        if (roles !== null && lim > EPS) {
+          let labels = null;
+          if (laneLabels !== null) {                 // подписи на этой геометрии
+            if (boxes !== cachedBox) {
+              cachedBox = boxes;
+              cachedLabels = laneLabels(boxes);
+            }
+            labels = cachedLabels;
+          }
+          const laneLim = laneLimit(boxes, ids, arts, roles, laneGap, labels);
           if (laneLim !== null) lim = Math.min(lim, laneLim);
         }
         if (lim <= EPS) continue;
@@ -569,13 +651,12 @@ export function growLabelBand(lab, geo, boxes, cols, rows, granted) {
 }
 
 /**
- * Размещаются ли подписи на геометрии `boxes` (шаг 8): линии тока заново,
- * при `lines` — потоки сообщений и ассоциации, затем `placeLabelsGeo`.
- * `LabelNoPlace` — подписи места нет.
+ * Подписи шага 7 на геометрии `boxes` (чистые координаты): как
+ * `placeLabelsGeo` — `[подписи, места артефактов]` или `null` (не находят
+ * места). `kinds` — какие виды подписей ставить (`null` — все); `lines` —
+ * считать ли трассы потоков сообщений и ассоциаций (они — препятствия).
  */
-export function labelsPlaceable(diagram, items, fds, boxes, places0, boxes0, options = {}) {
-  const kinds = options.kinds || null;
-  const lines = options.lines !== false;
+export function placeLabelsAt(diagram, items, fds, boxes, places0, boxes0, kinds = null, lines = true) {
   try {
     const places = moveArtifacts(places0, boxes0, boxes);
     const flows = deriveGeo(fds, boxes, placeRects(places));
@@ -588,12 +669,35 @@ export function labelsPlaceable(diagram, items, fds, boxes, places0, boxes0, opt
       });
     }
     const geo = labelGeo(boxes, flows, msg, assoc, places);
-    placeLabelsGeo(diagram, items, geo, kinds);
-    return true;
+    return [ placeLabelsGeo(diagram, items, geo, kinds), places ];
   } catch (error) {
-    if (error instanceof LabelNoPlace) return false;
+    if (error instanceof LabelNoPlace) return null;
     throw error;
   }
+}
+
+/**
+ * Размещаются ли подписи на геометрии `boxes` (шаг 8): линии тока заново,
+ * при `lines` — потоки сообщений и ассоциации, затем `placeLabelsGeo`.
+ * `LabelNoPlace` — подписи места нет.
+ *
+ * `options.laneGap` — зазор между содержимым соседних дорожек (`LANE_GAP`):
+ * подписи элементов — часть содержимого дорожки (`laneBands`), поэтому сдвиг,
+ * после которого плашка пересекает линию-разделитель дорожек, недопустим
+ * (`laneGapOk`); `null` — дорожки не проверяются.
+ */
+export function labelsPlaceable(diagram, items, fds, boxes, places0, boxes0, options = {}) {
+  const kinds = options.kinds || null;
+  const lines = options.lines !== false;
+  const laneGap = options.laneGap === undefined ? null : options.laneGap;
+  const res = placeLabelsAt(diagram, items, fds, boxes, places0, boxes0,
+    kinds, lines);
+  if (res === null) return false;
+  const [ labels, places ] = res;
+  if (laneGap !== null && !laneGapOk(items, boxes, places, labels, laneGap)) {
+    return false;
+  }
+  return true;
 }
 
 /**

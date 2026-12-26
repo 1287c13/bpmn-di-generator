@@ -5,8 +5,9 @@ import { SUBPROCESS_HEADER, SUBPROCESS_PAD } from './constants.js';
 
 /**
  * Габарит содержимого раскладки `[x0, y0, x1, y1]`: боксы, артефакты,
- * подписи. Пустая раскладка (пустая структура) — габарит 0×0 в начале
- * координат.
+ * подписи и линии (waypoints потоков и ассоциаций) — всё, что видно в рамке
+ * (обходная ветка идёт ниже боксов — рамка держит и её). Пустая раскладка
+ * (пустая структура) — габарит 0×0 в начале координат.
  */
 export function contentBbox(geom) {
   let xs0 = 1e18, ys0 = 1e18, xs1 = -1e18, ys1 = -1e18;
@@ -25,6 +26,14 @@ export function contentBbox(geom) {
     const r = lab.rect;
     xs0 = Math.min(xs0, r[0]); ys0 = Math.min(ys0, r[1]);
     xs1 = Math.max(xs1, r[0] + r[2]); ys1 = Math.max(ys1, r[1] + r[3]);
+  }
+  for (const key of [ 'flows', 'msg_flows', 'assoc' ]) {
+    for (const f of geom[key] || []) {
+      for (const p of f.waypoints || []) {
+        xs0 = Math.min(xs0, p[0]); ys0 = Math.min(ys0, p[1]);
+        xs1 = Math.max(xs1, p[0]); ys1 = Math.max(ys1, p[1]);
+      }
+    }
   }
   if (xs1 < xs0) return [ 0.0, 0.0, 0.0, 0.0 ];   // содержимого нет
   return [ xs0, ys0, xs1, ys1 ];

@@ -10,6 +10,7 @@ import { buildState, compress, deriveGrid } from './step05Compress.js';
 import { geometry, placeLabels } from './step07Labels.js';
 import {
   alignGaps, artifactOffsets, capture, compact, geometryGeo, labelsPlaceable,
+  placeLabelsAt,
 } from './step08Bands.js';
 import {
   applyEventPlaces, findEventPlaces, shiftIsolatedFragments,
@@ -62,12 +63,21 @@ export function layoutStructure(diagram, spId) {
     if (it.attached) attachedOf.set(it.id, it.attached);
   }
 
-  const labelsOk = (nb) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0);
+  const labelsOk = (nb) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0,
+    { laneGap: LANE_GAP });
   const labelsOkFrag = (nb) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0,
-    { kinds: [ 'element', 'flow' ], lines: false });
+    { kinds: [ 'element', 'flow' ], lines: false, laneGap: LANE_GAP });
+  // содержимое дорожки — боксы, артефакты и подписи элементов: предел подъёма
+  // полосы (`laneLimit`) берёт подписи элементов на этой геометрии
+  const laneLabels = (nb) => {
+    const res = placeLabelsAt(diagram, items, fds, nb, places0, boxes0,
+      [ 'element' ]);
+    return res === null ? null : res[0];
+  };
 
   let [ boxesF, ] = compact(fds, boxes0, cols, rows, arts, {
     roles: rolesOf, laneGap: LANE_GAP, labelsOk, attached: attachedOf,
+    laneLabels,
   });
   boxesF = alignGaps(boxesF, cols, rows);                // тесные зазоры — до SPACE
 
@@ -100,6 +110,7 @@ export function layoutStructure(diagram, spId) {
     if (logPre.length === plans.length) {          // фрагменты выведены — компакция
       let [ got, ] = compact(fds, boxesTmp, colsF, rowsF, arts, {
         roles: rolesOf, laneGap: LANE_GAP, labelsOk, attached: attachedOf,
+        laneLabels,
       });
       got = alignGaps(got, colsF, rowsF);
       // место — заново по скомпактированной геометрии (края чужих боксов и

@@ -3482,21 +3482,75 @@ def _max_valid(fds, boxes, ids, axis, lim, arts=(), space=SPACE,
     return lo, ok(nb)
 
 
-def _lane_limit(boxes, ids, arts, roles, lane_gap):
+def lane_bands(items, boxes, places, labels):
+    """Диапазоны содержимого дорожек (ролей) по вертикали: {роль: [top, bottom]}.
+
+    Содержимое дорожки — то, что видно на схеме: боксы элементов, габариты
+    их артефактов и подписи элементов (`labels` — записи place_labels_geo).
+    Та же полоса роли, что у pool_shapes: граница соседних дорожек — середина
+    зазора между диапазонами.
+    """
+    bands = {}
+    for it in items:
+        b = boxes[it['id']]
+        band = bands.setdefault(it['role'], [b[1], b[1] + b[3]])
+        band[0] = min(band[0], b[1])
+        band[1] = max(band[1], b[1] + b[3])
+        for pl in places.get(it['id'], ()):
+            band[0] = min(band[0], pl['y'])
+            band[1] = max(band[1], pl['y'] + pl['art']['h'])
+    role_of = {it['id']: it['role'] for it in items}
+    for lab in labels:
+        if lab['kind'] == 'element' and lab['id'] in role_of:
+            r = lab['rect']
+            band = bands[role_of[lab['id']]]
+            band[0] = min(band[0], r[1])
+            band[1] = max(band[1], r[1] + r[3])
+    return bands
+
+
+def lane_gap_ok(items, boxes, places, labels, lane_gap):
+    """Зазор между содержимым дорожек не меньше lane_gap (`LANE_GAP`).
+
+    То же правило, что у `_lane_limit`: дорожка с большей ролью не ближе
+    lane_gap к низу содержимого дорожек с меньшим номером роли — боксов,
+    габаритов артефактов и подписей элементов (`lane_bands`). Тогда
+    линия-разделитель дорожек (середина зазора) отстоит от содержимого не
+    меньше чем на POOL_PAD и не пересекает ни форму, ни подпись.
+    """
+    bands = lane_bands(items, boxes, places, labels)
+    bottom = None
+    for role in sorted(bands):
+        if bottom is not None and bands[role][0] - bottom < lane_gap - EPS:
+            return False
+        bottom = bands[role][1] if bottom is None \
+            else max(bottom, bands[role][1])
+    return True
+
+
+def _lane_limit(boxes, ids, arts, roles, lane_gap, labels=None):
     """Предел подъёма полосы по дорожкам: не заходить в дорожки выше.
 
     Полоса (все элементы одной строки слота — одной роли) поднимается не
     выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
-    роли (боксы и габариты их артефактов): линия-разделитель дорожек
-    проходит посередине зазора и не пересекает элементы. None — дорожек
-    выше нет.
+    роли: содержимое — боксы, габариты их артефактов и подписи элементов
+    (`labels` — записи place_labels_geo на этой геометрии, как в
+    `lane_bands`). Линия-разделитель дорожек проходит посередине зазора и
+    не пересекает ни формы, ни подписи. None — дорожек выше нет.
     """
     role = roles[ids[0]]
     rects = art_rects(arts, boxes)
+    lab_rects = {}
+    for lab in labels or ():
+        if lab['kind'] == 'element':
+            lab_rects[lab['id']] = lab['rect']
     top = min(boxes[i][1] for i in ids)
     for host, r in rects:
         if host in ids:
             top = min(top, r[1])
+    for eid in ids:
+        if eid in lab_rects:
+            top = min(top, lab_rects[eid][1])
     bottom = None
     for eid, rl in roles.items():
         if rl >= role:
@@ -3506,6 +3560,8 @@ def _lane_limit(boxes, ids, arts, roles, lane_gap):
         for host, r in rects:
             if host == eid:
                 val = max(val, r[1] + r[3])
+        if eid in lab_rects:
+            val = max(val, lab_rects[eid][1] + lab_rects[eid][3])
         bottom = val if bottom is None else max(bottom, val)
     if bottom is None:
         return None
@@ -3514,7 +3570,7 @@ def _lane_limit(boxes, ids, arts, roles, lane_gap):
 
 def compact(fds, boxes, cols, rows, arts=(), space=SPACE,
             max_rounds=MAX_ROUNDS, roles=None, lane_gap=0.0,
-            labels_ok=None, attached=None):
+            labels_ok=None, attached=None, lane_labels=None):
     """Полосное сжатие раскладки.
 
     Горизонтальный проход: столбцы по очереди слева направо, полоса
@@ -3530,7 +3586,10 @@ def compact(fds, boxes, cols, rows, arts=(), space=SPACE,
     roles — {id: роль} (дорожка элемента), lane_gap — мин. зазор между
     содержимым соседних дорожек: вертикальный проход не поднимает полосу
     выше, чем на lane_gap от низа содержимого дорожек с меньшим номером
-    роли (_lane_limit) — дорожки остаются разделимыми.
+    роли (_lane_limit) — дорожки остаются разделимыми. Содержимое дорожки —
+    боксы, габариты артефактов и подписи элементов: lane_labels(boxes)
+    отдаёт подписи элементов на этой геометрии (как place_labels_geo; None —
+    подписи не учитываются, только боксы и артефакты).
 
     labels_ok — проверка «подписи размещаются» (шаг 7): сдвиг полосы,
     после которого подпись не находит места, недопустим — сжатие не
@@ -3542,6 +3601,7 @@ def compact(fds, boxes, cols, rows, arts=(), space=SPACE,
     boxes = {k: list(v) for k, v in boxes.items()}
     log = []
     rnd = 0
+    cached_box, cached_labels = None, None
     while rnd < max_rounds:
         rnd += 1
         n0 = len(log)
@@ -3567,8 +3627,14 @@ def compact(fds, boxes, cols, rows, arts=(), space=SPACE,
             for k in sorted(rows):
                 ids = rows[k]
                 lim = shift_limit(boxes, ids, 1, space)
-                if roles is not None:
-                    lane_lim = _lane_limit(boxes, ids, arts, roles, lane_gap)
+                if roles is not None and lim > EPS:
+                    labels = None
+                    if lane_labels:            # подписи на этой геометрии
+                        if boxes is not cached_box:
+                            cached_box, cached_labels = boxes, lane_labels(boxes)
+                        labels = cached_labels
+                    lane_lim = _lane_limit(boxes, ids, arts, roles, lane_gap,
+                                           labels)
                     if lane_lim is not None:
                         lim = min(lim, lane_lim)
                 if lim <= EPS:
@@ -3794,21 +3860,14 @@ def _grow_label_band(lab, geo, boxes, cols, rows, granted):
     return None
 
 
-def _labels_placeable(diagram, items, fds, boxes, places0, boxes0,
-                      kinds=None, lines=True):
-    """Подписи шага 8 размещаются на этой геометрии (без раздвижения).
+def _place_labels_at(diagram, items, fds, boxes, places0, boxes0,
+                     kinds=None, lines=True):
+    """Подписи шага 7 на геометрии boxes (чистые координаты): как
+    place_labels_geo — (подписи, места артефактов) | None (не находят места).
 
-    Проверка для сжатия (compact, labels_ok): сдвиг полосы, после которого
-    подпись шага 7 не находит валидного кандидата, недопустим — сжатие не
-    создаёт тесную геометрию.
-
-    kinds — какие виды подписей проверять ({'element', 'flow', 'message',
+    kinds — какие виды подписей ставить ({'element', 'flow', 'message',
     'assoc'}); None — все. lines — считать ли трассы потоков сообщений и
     ассоциаций (они — препятствия для подписей); False — не считать вовсе.
-    Шаг 9 (сдвиг изолированного фрагмента) проверяет подписи элементов и
-    линий тока (kinds=('element', 'flow')) без линий сообщений и
-    ассоциаций (lines=False): это не коллайдеры фрагмента, после сдвига
-    они прокладываются заново.
     """
     try:
         bt = {k: tuple(v) for k, v in boxes.items()}
@@ -3822,10 +3881,41 @@ def _labels_placeable(diagram, items, fds, boxes, places0, boxes0,
         else:
             msg, assoc = [], []
         geo = label_geo(bt, flows, msg, assoc, places)
-        place_labels_geo(diagram, items, geo, kinds=kinds)
-        return True
+        return place_labels_geo(diagram, items, geo, kinds=kinds), places
     except LabelNoPlace:
+        return None
+
+
+def _labels_placeable(diagram, items, fds, boxes, places0, boxes0,
+                      kinds=None, lines=True, lane_gap=None):
+    """Подписи шага 8 размещаются на этой геометрии (без раздвижения).
+
+    Проверка для сжатия (compact, labels_ok): сдвиг полосы, после которого
+    подпись шага 7 не находит валидного кандидата, недопустим — сжатие не
+    создаёт тесную геометрию.
+
+    kinds — какие виды подписей проверять ({'element', 'flow', 'message',
+    'assoc'}); None — все. lines — считать ли трассы потоков сообщений и
+    ассоциаций (они — препятствия для подписей); False — не считать вовсе.
+    Шаг 9 (сдвиг изолированного фрагмента) проверяет подписи элементов и
+    линий тока (kinds=('element', 'flow')) без линий сообщений и
+    ассоциаций (lines=False): это не коллайдеры фрагмента, после сдвига
+    они прокладываются заново.
+
+    lane_gap — зазор между содержимым соседних дорожек (`LANE_GAP`):
+    подписи элементов — часть содержимого дорожки (`lane_bands`), поэтому
+    сдвиг, после которого плашка пересекает линию-разделитель дорожек,
+    недопустим (lane_gap_ok); None — дорожки не проверяются.
+    """
+    res = _place_labels_at(diagram, items, fds, boxes, places0, boxes0,
+                           kinds=kinds, lines=lines)
+    if res is None:
         return False
+    labels, places = res
+    if lane_gap is not None and not lane_gap_ok(items, boxes, places,
+                                                labels, lane_gap):
+        return False
+    return True
 
 
 def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
@@ -4177,8 +4267,9 @@ def apply_event_places(plans, boxes, fds, arts, roles, space=SPACE,
 
 def content_bbox(geom):
     """Габарит содержимого раскладки (x0, y0, x1, y1): боксы, артефакты,
-    подписи. Пустая раскладка (пустая структура) — габарит 0×0 в начале
-    координат."""
+    подписи и линии (waypoints потоков и ассоциаций) — всё, что видно в
+    рамке (обходная ветка идёт ниже боксов — рамка держит и её). Пустая
+    раскладка (пустая структура) — габарит 0×0 в начале координат."""
     xs0, ys0, xs1, ys1 = 1e18, 1e18, -1e18, -1e18
     for b in geom['boxes'].values():
         xs0, ys0 = min(xs0, b[0]), min(ys0, b[1])
@@ -4193,6 +4284,11 @@ def content_bbox(geom):
         r = lab['rect']
         xs0, ys0 = min(xs0, r[0]), min(ys0, r[1])
         xs1, ys1 = max(xs1, r[0] + r[2]), max(ys1, r[1] + r[3])
+    for key in ('flows', 'msg_flows', 'assoc'):
+        for f in geom.get(key, ()):
+            for p in f['waypoints']:
+                xs0, ys0 = min(xs0, p[0]), min(ys0, p[1])
+                xs1, ys1 = max(xs1, p[0]), max(ys1, p[1])
     if xs1 < xs0:                        # содержимого нет — пустая структура
         return 0.0, 0.0, 0.0, 0.0
     return xs0, ys0, xs1, ys1
@@ -4254,17 +4350,26 @@ def layout_structure(diagram, sp_id=None):
                    if it.get('attached')}
 
     def labels_ok(nb):
-        return _labels_placeable(diagram, items, fds, nb, places0, boxes0)
+        return _labels_placeable(diagram, items, fds, nb, places0, boxes0,
+                                 lane_gap=LANE_GAP)
 
     def labels_ok_frag(nb):
         # шаг 9: линии сообщений и ассоциаций — не коллайдеры фрагмента
         return _labels_placeable(diagram, items, fds, nb, places0, boxes0,
-                                 kinds=('element', 'flow'), lines=False)
+                                 kinds=('element', 'flow'), lines=False,
+                                 lane_gap=LANE_GAP)
+
+    def lane_labels(nb):
+        # содержимое дорожки — боксы, артефакты и подписи элементов: предел
+        # подъёма полосы (_lane_limit) берёт подписи на этой геометрии
+        res = _place_labels_at(diagram, items, fds, nb, places0, boxes0,
+                               kinds=('element',))
+        return res[0] if res is not None else None
 
     boxes_f, _log8 = compact(
         fds, boxes0, cols, rows, arts,
         roles=roles_of, lane_gap=LANE_GAP,
-        labels_ok=labels_ok, attached=attached_of)
+        labels_ok=labels_ok, attached=attached_of, lane_labels=lane_labels)
     boxes_f = align_gaps(boxes_f, cols, rows)   # тесные зазоры — до SPACE
     # шаг 9: финальный сдвиг изолированных фрагментов (ловящие ссылки)
     boxes_f, _log9 = shift_isolated_fragments(
@@ -4294,7 +4399,8 @@ def layout_structure(diagram, sp_id=None):
             got, _log8b = compact(
                 fds, boxes_tmp, cols_f, rows_f, arts,
                 roles=roles_of, lane_gap=LANE_GAP,
-                labels_ok=labels_ok, attached=attached_of)
+                labels_ok=labels_ok, attached=attached_of,
+                lane_labels=lane_labels)
             got = align_gaps(got, cols_f, rows_f)
             plans = find_event_places(     # место — заново на скомпакти-
                 diagram, items, fds, got, arts, roles_of, space=SPACE,
@@ -4346,10 +4452,11 @@ def pool_shapes(diagram, items, geom, process_id=None):
     полноценный шаг «пул и дорожки»). Рамка по финальной раскладке процесса
     (`process_id`; по умолчанию — первый процесс; у каждого процесса свои
     дорожки и свой участник):
-      * дорожка роли — вертикальный диапазон её содержимого (боксы,
-        артефакты, подписи элементов); граница соседних дорожек — середина
-        зазора между диапазонами (зазор ≥ LANE_GAP обеспечен шагом 8:
-        _lane_limit не пускает полосу в чужие дорожки);
+      * дорожка роли — вертикальный диапазон её содержимого (`lane_bands`:
+        боксы, артефакты, подписи элементов); граница соседних дорожек —
+        середина зазора между диапазонами (зазор ≥ LANE_GAP обеспечен шагом
+        8: `_lane_limit` и `lane_gap_ok` не пускают полосу в чужие дорожки
+        вместе с подписями);
       * содержимое отстоит от линий пула и дорожек на POOL_PAD: рамка
         дорожек — габарит содержимого плюс POOL_PAD со всех сторон;
       * пул — рамка дорожек плюс шапка POOL_HEADER слева (полоса имени
@@ -4372,23 +4479,7 @@ def pool_shapes(diagram, items, geom, process_id=None):
     pool = diagram.pool_participant(pid)
     if not lanes and pool is None:
         return {}
-    roles = {}
-    for it in items:
-        b = geom['boxes'][it['id']]
-        band = roles.setdefault(it['role'], [b[1], b[1] + b[3]])
-        band[0] = min(band[0], b[1])
-        band[1] = max(band[1], b[1] + b[3])
-        for pl in geom['places'].get(it['id'], ()):
-            art = pl['art']
-            band[0] = min(band[0], pl['y'])
-            band[1] = max(band[1], pl['y'] + art['h'])
-    role_of = {it['id']: it['role'] for it in items}
-    for lab in geom['labels']:                # подписи элементов — в дорожку
-        if lab['kind'] == 'element' and lab['id'] in role_of:
-            r = lab['rect']
-            band = roles[role_of[lab['id']]]
-            band[0] = min(band[0], r[1])
-            band[1] = max(band[1], r[1] + r[3])
+    roles = lane_bands(items, geom['boxes'], geom['places'], geom['labels'])
     xs0, ys0, xs1, ys1 = content_bbox(geom)
     n = len(lanes)
     bands = []

@@ -299,11 +299,20 @@ def main(probe_only=False):
     roles = {it['id']: it['role'] for it in items}
     attached = {it['id']: it['attached'] for it in items
                 if it.get('attached')}
+    def labels_ok(nb):
+        return bands8._labels_ok(diagram, items, fds, nb, places0, boxes0,
+                                 lane_gap=bands8.LANE_GAP)
+
+    def lane_labels(nb):                  # содержимое дорожки — и подписи
+        res = bands8._place_labels_at(diagram, items, fds, nb, places0,
+                                      boxes0, kinds=('element',))
+        return res[0] if res is not None else None
+
     boxes_f, log = bands8.compact(
         fds, boxes0, cols, rows, arts,
-        labels_ok=lambda nb: bands8._labels_ok(diagram, items, fds, nb,
-                                               places0, boxes0),
-        roles=roles, lane_gap=bands8.LANE_GAP, attached=attached)
+        labels_ok=labels_ok,
+        roles=roles, lane_gap=bands8.LANE_GAP, attached=attached,
+        lane_labels=lane_labels)
 
     if probe_only:
         probe(boxes0, boxes_f, log, diagram, items, fds, places0, lab7)

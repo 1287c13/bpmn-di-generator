@@ -8,6 +8,7 @@ import { addStructureDi } from './convertDi.js';
 import { poolParticipant } from './diagram.js';
 import { contentBbox } from './frame.js';
 import { candidates, valid } from './step07Labels.js';
+import { laneBands } from './step08Bands.js';
 import { messageRoute } from './step06MessageFlows.js';
 import { plateSize, wrapWords } from './textMetrics.js';
 
@@ -57,27 +58,7 @@ export function poolShapes(diagram, items, geom, processId = null) {
   const lanes = diagram.lanes_by_process.get(pid) || [];
   const pool = poolParticipant(diagram, pid);
   if (!lanes.length && pool === null) return new Map();
-  const roles = new Map();
-  for (const it of items) {
-    const b = geom.boxes.get(it.id);
-    if (!b) continue;
-    if (!roles.has(it.role)) roles.set(it.role, [ b[1], b[1] + b[3] ]);
-    const band = roles.get(it.role);
-    band[0] = Math.min(band[0], b[1]);
-    band[1] = Math.max(band[1], b[1] + b[3]);
-    for (const pl of geom.places.get(it.id) || []) {
-      band[0] = Math.min(band[0], pl.y);
-      band[1] = Math.max(band[1], pl.y + pl.art.h);
-    }
-  }
-  const roleOf = new Map(items.map(it => [ it.id, it.role ]));
-  for (const lab of geom.labels) {                // подписи элементов — в дорожку
-    if (lab.kind !== 'element' || !roleOf.has(lab.id)) continue;
-    const r = lab.rect;
-    const band = roles.get(roleOf.get(lab.id));
-    band[0] = Math.min(band[0], r[1]);
-    band[1] = Math.max(band[1], r[1] + r[3]);
-  }
+  const roles = laneBands(items, geom.boxes, geom.places, geom.labels);
   const [ xs0, ys0, xs1, ys1 ] = contentBbox(geom);
   const n = lanes.length;
   const bands = [];

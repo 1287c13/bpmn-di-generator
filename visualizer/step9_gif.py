@@ -100,15 +100,23 @@ def build_states(diagram):
                 if it.get('attached')}
 
     def labels_ok(nb):
-        return bands8._labels_ok(diagram, items, fds, nb, places0, boxes0)
+        return bands8._labels_ok(diagram, items, fds, nb, places0, boxes0,
+                                 lane_gap=bands8.LANE_GAP)
 
     def labels_ok_frag(nb):               # линии шага 6 — не коллайдеры
         return bands8._labels_ok(diagram, items, fds, nb, places0, boxes0,
-                                 kinds=('element', 'flow'), lines=False)
+                                 kinds=('element', 'flow'), lines=False,
+                                 lane_gap=bands8.LANE_GAP)
+
+    def lane_labels(nb):                  # содержимое дорожки — и подписи
+        res = bands8._place_labels_at(diagram, items, fds, nb, places0,
+                                      boxes0, kinds=('element',))
+        return res[0] if res is not None else None
 
     boxes8, _log8 = bands8.compact(
         fds, boxes0, cols, rows, arts, roles=roles,
-        lane_gap=bands8.LANE_GAP, labels_ok=labels_ok, attached=attached)
+        lane_gap=bands8.LANE_GAP, labels_ok=labels_ok, attached=attached,
+        lane_labels=lane_labels)
     boxes8 = bands8.align_gaps(boxes8, cols, rows)
 
     # --- шаг 9: фрагменты ловящих ссылок (сдвиг влево) --------------------
@@ -138,7 +146,7 @@ def build_states(diagram):
             got, log8b = bands8.compact(
                 fds, boxes_tmp, cols_f, rows_f, arts, roles=roles,
                 lane_gap=bands8.LANE_GAP, labels_ok=labels_ok,
-                attached=attached)
+                attached=attached, lane_labels=lane_labels)
             got = bands8.align_gaps(got, cols_f, rows_f)
             boxes_got = got
             plans = model.find_event_places(   # место — заново по скомпакти-
