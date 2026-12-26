@@ -39,12 +39,13 @@ export function plateSize(text) {
 
 /**
  * Строки текста, свёрнутые по ширине `maxW` (перенос по словам).
- * Слово не рвётся; `cap` — сколько символов влезает в `maxW`.
+ * Слово не рвётся; `cap` — сколько символов влезает в `maxW` по общей
+ * метрике текста (`CHAR_W`).
  */
-export function textLines(text, maxW, charW = CHAR_W) {
+export function textLines(text, maxW) {
   const words = String(text === null || text === undefined ? '' : text)
     .split(/\s+/).filter(Boolean);
   if (!words.length) return [];
-  const cap = Math.max(1, Math.trunc(maxW / (charW || CHAR_W)));
+  const cap = Math.max(1, Math.trunc(maxW / CHAR_W));
   return wrapWords(words, cap);
 }

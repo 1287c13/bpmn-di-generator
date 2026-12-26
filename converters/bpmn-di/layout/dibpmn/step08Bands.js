@@ -11,7 +11,7 @@ import {
 import {
   rectDist, rectSegDist, rectsOverlap, segHitsRect, segOrient,
 } from './geometry.js';
-import { handle } from './step04Flows.js';
+import { handle, zWaypoints } from './step04Flows.js';
 import {
   associationLines, nestedBoxes, routeMessageFlows,
 } from './step06MessageFlows.js';
@@ -24,8 +24,8 @@ export function flowTypeGeo(fd, boxes) {
   const bs = boxes.get(fd.src), bt = boxes.get(fd.tgt);
   const cyS = bs[1] + bs[3] / 2.0;
   const cyT = bt[1] + bt[3] / 2.0;
-  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br') &&
-      Math.abs(cyS - cyT) < EPS) {
+  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br' ||
+       t.endsWith('z')) && Math.abs(cyS - cyT) < EPS) {
     return (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) ? 'rl' : 'tt';
   }
   return t;
@@ -33,10 +33,12 @@ export function flowTypeGeo(fd, boxes) {
 
 /**
  * Ломаная типа `t` по боксам (формулы A8–A9); нулевые отрезки убираются.
+ * Z-тип (A15, ...+'z') — своя ломаная (`zWaypoints`).
  * `bb` — горизонталь под всеми, кого ветка обходит, с запасом
  * `max(LINE_BAND + ARTIFACT_RING, SPACE)`.
  */
 export function waypointsGeo(fd, t, boxes) {
+  if (t.endsWith('z')) return zWaypoints(fd, t, boxes);
   const src = boxes.get(fd.src), tgt = boxes.get(fd.tgt);
   const first = handle(src, t[0]);
   const last = handle(tgt, t[1]);
@@ -128,6 +130,10 @@ export function validGeo(fds, boxes, flows, arts = [], space = SPACE, attached =
       if (o === null || o === 'd' ||
           Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < EPS_SEG) {
         return 'segment ' + fl.id;
+      }
+      if (wps.length > 2 &&
+          Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < space - EPS) {
+        return 'knee ' + fl.id;
       }
     }
   }

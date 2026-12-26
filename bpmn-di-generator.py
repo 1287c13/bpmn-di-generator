@@ -53,12 +53,24 @@ BOUNDARY_INSET = 13.0   # пограничное событие: центр — 
 TEXT_PAD = 10.0           # поле вокруг имени задачи внутри фигуры
 ARTIFACT_TEXT_PAD = 8.0   # поле вокруг текста сноски внутри рамки
 ARTIFACT_LABEL_GAP = 4.0  # зазор между фигурой объекта данных и подписью
-# метрика текста сноски — по рендеру bpmn.io: Arial 12px (шаг строки 14.4,
-# ширина символа ≈ 6.0–6.8 — берём 6.5 консервативно; перенос по ширине
-# LABEL_MAX_W = 90 = 13 символов; так переносы совпадают с рендером, и текст
-# помещается в рамку сноски)
-ANNOT_CHAR_W = 6.5
-ANNOT_LINE_H = 14.4
+# Метрика текста — ОДНА на весь текст схемы: подписи (шаг 7), сноски и имена
+# внутри фигур (шаг 3). bpmn.io рисует текст Arial: внутри фигур (задачи,
+# сноски, дорожки, пул) кегль 12px, внешние подписи (BPMNLabel) — 11px
+# (externalStyle = fontSize − 1); шаг строки — line-height 1.2 кегля (14.4).
+# Замер рендера bpmn.io по 307 строкам примеров (кириллица): средняя ширина
+# символа 0.53 кегля (6.4), худшая — 0.63 кегля (7.54).
+#   * CHAR_W — средняя ширина символа: по ней перенос строк (рендер переносит
+#     текст по фактическим ширинам, а не по худшей букве) и ширина плашек;
+#   * CHAR_W_MAX — худшая ширина символа: ею задаётся ширина рамки сноски —
+#     рамка наш бокс, в него рендер верстает текст; с запасом по худшей букве
+#     строка не вылезает за рамку и bpmn.io не режет слово пополам.
+TEXT_FONT = 12.0              # кегль текста bpmn.io (Arial), ед. сетки
+CHAR_W = 0.53 * TEXT_FONT     # 6.36 — средняя ширина символа (перенос, плашки)
+CHAR_W_MAX = 0.63 * TEXT_FONT  # 7.56 — худшая ширина (рамка сноски)
+LINE_H = 1.20 * TEXT_FONT     # 14.4 — шаг строки (line-height 1.2)
+LABEL_MAX_W = 90.0            # макс. ширина строки и плашки подписи (как в
+                              # bpmn.io: окно внешней подписи — 90 × 30;
+                              # перенос по словам на этой ширине)
 # активности с именем ВНУТРИ фигуры (все подтипы Task по спецификации BPMN +
 # callActivity; у подпроцессов/transaction/adHocSubProcess имя — в полосе
 # заголовка, её считает subprocess_size, см. CONTAINER_TAGS)
@@ -80,14 +92,8 @@ VERT_SHIFT = 2 * L      # 16 — шаг развода вертикалей пр
 CONFLICT_TRIES = 16     # максимум шагов сдвига коридора
 
 # --- шаг 7: подписи --------------------------------------------------------
-LABEL_FONT = 12.2       # кегль подписи, ед. сетки (12.0 + 0.2: плашки
-                        # считались тесновато — bpmn.io рисует Arial 11px, но
-                        # рендер шире метрики; шаг строки 13.42, ширина
-                        # символа 6.1, перенос по ширине 90 ≈ 14.7 символов)
-CHAR_W = 0.50 * LABEL_FONT   # ширина символа — 6.1
-LINE_H = 1.10 * LABEL_FONT   # высота строки — 13.42
-LABEL_MAX_W = 90.0      # макс. ширина плашки подписи (как в bpmn.io:
-                        # перенос по словам на этой ширине совпадает с рендером)
+# метрика текста (CHAR_W, LINE_H, LABEL_MAX_W) — общая для всех текстов
+# схемы, см. раздел «шаг 3: размеры по тексту»
 OFFSET = 10.0           # отступ подписи от точки выхода/маркера/элемента
 FLOW_LABEL_GAP = 2.0    # подпись ветки у изгиба стрелки — вплотную к waypoint
 MAX_PASSES = 100        # предохранитель цикла стабилизации шага 7
@@ -813,11 +819,12 @@ def artifact_size(diagram, aid):
     """Габарит артефакта (форма + подпись) по тексту — для кольца резерва.
 
     * сноска (textAnnotation): рамка = текст плюс поле ARTIFACT_TEXT_PAD со
-      всех сторон; текст — по метрике рендера сносок (Arial 12px: шаг
-      строки ANNOT_LINE_H = 14.4, ширина символа ANNOT_CHAR_W = 6.5,
-      перенос по ширине LABEL_MAX_W = 90 = 13 символов) — так переносы
-      совпадают с рендером и текст помещается в рамку; подписи-метки нет —
-      текст внутри;
+      всех сторон; текст — общей метрикой текста (перенос по средней ширине
+      CHAR_W и по LABEL_MAX_W — она же у подписей и имён элементов; шаг
+      строки LINE_H), а ширина рамки — по ХУДШЕЙ ширине символа CHAR_W_MAX:
+      рамка — наш бокс, в него рендер верстает текст, и с запасом по худшей
+      букве строка не вылезает за рамку (иначе bpmn.io режет слово пополам);
+      подписи-метки нет — текст внутри;
     * объект данных (dataObjectReference) и хранилище данных
       (dataStoreReference): фигура — из DI (значок),
       подпись — имя по тексту (plate_size), по центру под фигурой с
@@ -829,10 +836,13 @@ def artifact_size(diagram, aid):
     if art['tag'] == 'textAnnotation':
         text = (art.get('text') or '').strip()
         if text:
-            lines = text_lines(text, LABEL_MAX_W, ANNOT_CHAR_W)
-            sw = max(len(ln) for ln in lines) * ANNOT_CHAR_W \
+            lines = text_lines(text, LABEL_MAX_W)
+            # ширина рамки — по худшей ширине символа (CHAR_W_MAX): рамка наш
+            # бокс, рендер верстает в него текст; с запасом по худшей букве
+            # строка не вылезает и bpmn.io не режет слово пополам
+            sw = max(len(ln) for ln in lines) * CHAR_W_MAX \
                 + 2 * ARTIFACT_TEXT_PAD
-            sh = len(lines) * ANNOT_LINE_H + 2 * ARTIFACT_TEXT_PAD
+            sh = len(lines) * LINE_H + 2 * ARTIFACT_TEXT_PAD
         else:                             # пустая сноска — как в DI
             sw, sh = b['w'], b['h']
         return {'w': sw, 'h': sh,
@@ -1375,7 +1385,160 @@ def route_sequence_flows(diagram, grid, items, widths, heights):
                  first[1] + VISUAL_INDENT / 2.0)
         out[fid] = {'id': fid, 'kind': 'sequence', 'waypoints': wps,
                     'label': label, 'name': f.get('name', ''), 'type': a_type}
+    attached = {it['id']: it['attached'] for it in items
+                if it.get('attached')}
+    resolve_port_conflicts(out, diagram, boxes, attached)   # A15
     return out
+
+
+# --- A15. Порт: вход и выход на одной стороне -------------------------------
+
+def z_bend_x(side, first, last, src_id, tgt_id, boxes):
+    """X вертикали Z-стрелки — середина свободного коридора у выхода.
+
+    Коридор — от точки выхода вбок до ближайшего препятствия на пути
+    вертикали (бокс, пересекающий её по y: его ближняя к источнику сторона)
+    или до края цели. Выход направо — коридор вправо от правого края
+    источника (до левого края цели), налево — влево от левого края.
+    None — коридора нет (край цели не дальше края источника).
+    """
+    y0, y1 = sorted((first[1], last[1]))
+    if side == 'r':
+        lo, hi = first[0], last[0]
+        if hi <= lo + EPS:
+            return None
+        for bid, b in boxes.items():
+            if bid == src_id or bid == tgt_id:
+                continue
+            if b[1] + EPS < y1 and b[1] + b[3] > y0 + EPS \
+                    and lo + EPS < b[0] < hi:
+                hi = b[0]
+    else:                                     # 'l'
+        lo, hi = last[0], first[0]
+        if hi <= lo + EPS:
+            return None
+        for bid, b in boxes.items():
+            if bid == src_id or bid == tgt_id:
+                continue
+            if b[1] + EPS < y1 and b[1] + b[3] > y0 + EPS \
+                    and lo < b[0] + b[2] < hi - EPS:
+                lo = b[0] + b[2]
+    return (lo + hi) / 2.0
+
+
+def z_waypoints(fd, t, boxes):
+    """Ломаная Z-стрелки: тип `t` — выход (r/l), вход, 'z' (лишнее звено).
+
+    Выход из бокового джойнта, вертикаль по середине свободного коридора,
+    вход в тот же джойнт цели: [first, (X, y_first), (X, y_last), last];
+    нулевые отрезки убираются (как в grid_waypoints).
+    """
+    src, tgt = boxes[fd['src']], boxes[fd['tgt']]
+    first = handle(src, t[0])
+    last = handle(tgt, t[1])
+    x = z_bend_x(t[0], first, last, fd['src'], fd['tgt'], boxes)
+    wps = [first, last] if x is None \
+        else [first, (x, first[1]), (x, last[1]), last]
+    out = [wps[0]]
+    for p in wps[1:]:
+        if abs(p[0] - out[-1][0]) < EPS_SEG \
+                and abs(p[1] - out[-1][1]) < EPS_SEG:
+            continue
+        out.append(p)
+    return out
+
+
+def route_ok(fd, wps, boxes, attached=None):
+    """Кандидат ломаной стрелки геометрически корректен (как valid_geo).
+
+    Отрезки осевые; внутренность боксов (всех — и своих концов тоже) не
+    пересекается; к чужим боксам (кроме своих концов и их пограничных
+    событий) — не ближе SPACE; колено ломаной с изгибом — не короче SPACE.
+    Те же требования, что у valid_geo шага 8: иначе геометрия шага 4 не
+    пройдёт его проверку, и сжатие полос не пойдёт.
+    """
+    att = attached or {}
+    skip = {fd['src'], fd['tgt'], att.get(fd['src']), att.get(fd['tgt'])}
+    skip.update(att)
+    for p, q in zip(wps, wps[1:]):
+        if _seg_orient(p, q) in (None, 'd'):
+            return False
+        if len(wps) > 2 \
+                and abs(p[0] - q[0]) + abs(p[1] - q[1]) < SPACE - EPS:
+            return False
+        for bid, box in boxes.items():
+            if _seg_hits_rect(p, q, box):
+                return False
+            if bid not in skip and rect_seg_dist(box, p, q) < SPACE - EPS:
+                return False
+    return True
+
+
+def resolve_port_conflicts(flows, diagram, boxes, attached):
+    """A15. Порт элемента — не вход и выход разом.
+
+    Если на сторону элемента входит стрелка (её последняя точка — хендл
+    стороны) и с той же стороны выходит другая (первая точка — тот же
+    хендл), выходящая стрелка уходит из бокового джойнта в сторону цели:
+    правого, если цель правее источника, иначе левого. Кандидаты — первый
+    подошедший (геометрия корректна по `route_ok`, порт выхода не занят
+    входом другой стрелки):
+      1) тот же джойнт входа цели, +1 звено — Z-ломаная: вбок от выхода,
+         вертикаль по середине свободного коридора, вбок в джойнт входа
+         (тип s+t+'z', s ∈ {r, l}, t ∈ {l, r});
+      2) ближний вертикальный джойнт цели — низ, если цель выше, верх,
+         если ниже: вбок, вертикаль — без лишнего звена (тип rb/rt);
+    затем то же от противоположного бокового джойнта. Не подошёл ни один
+    кандидат — остаётся прежняя ломаная.
+
+    Правка — только здесь, на шаге 4: геометрия стрелки выбирается один
+    раз и дальше (шаги 5, 8, 9) заморожена.
+    """
+    ports = {}
+    for fid, fl in flows.items():
+        wps = fl['waypoints']
+        k0 = (round(wps[0][0], 4), round(wps[0][1], 4))
+        k1 = (round(wps[-1][0], 4), round(wps[-1][1], 4))
+        ports.setdefault(k0, {'out': [], 'in': []})['out'].append(fid)
+        ports.setdefault(k1, {'out': [], 'in': []})['in'].append(fid)
+    todo = []
+    for uses in ports.values():
+        if uses['out'] and uses['in']:
+            todo.extend(uses['out'])
+    for fid in todo:
+        fl = flows[fid]
+        f = diagram.flows[fid]
+        src_id, tgt_id = f['source'], f['target']
+        sb, tb = boxes[src_id], boxes[tgt_id]
+        entry = fl['type'][1]
+        side = 'r' if (tb[0] + tb[2] / 2.0) > (sb[0] + sb[2] / 2.0) else 'l'
+        near = 'b' if (tb[1] + tb[3] / 2.0) < (sb[1] + sb[3] / 2.0) else 't'
+        cands = []
+        for s in (side, 'l' if side == 'r' else 'r'):
+            if entry in ('l', 'r'):
+                cands.append(s + entry + 'z')
+            cands.append(s + near)
+        fd = {'src': src_id, 'tgt': tgt_id}
+        for nt in cands:
+            hp = handle(sb, nt[0])
+            uses = ports.get((round(hp[0], 4), round(hp[1], 4)))
+            if uses and uses['in']:
+                continue                       # порт выхода занят входом
+            if nt.endswith('z'):
+                wps = z_waypoints(fd, nt, boxes)
+            else:
+                first = handle(sb, nt[0])
+                last = handle(tb, nt[1])
+                wps = [first, (last[0], first[1]), last]
+                wps = [p for i, p in enumerate(wps)
+                       if i == 0 or abs(p[0] - wps[i - 1][0]) > EPS
+                       or abs(p[1] - wps[i - 1][1]) > EPS]
+            if len(wps) >= 2 and route_ok(fd, wps, boxes, attached):
+                fl['type'] = nt
+                fl['waypoints'] = wps
+                fl['label'] = (wps[0][0] + VISUAL_INDENT / 2.0,
+                               wps[0][1] + VISUAL_INDENT / 2.0)
+                break
 
 
 # --- A14. Развод артефактов с линиями --------------------------------------
@@ -1551,16 +1714,17 @@ def grid_flow_type(fd, pos):
     Единственное допустимое изменение — удаление вертикального звена при
     вертикальном сжатии: цель пришла в строку источника (`r(s) == r(t)`),
     вертикаль не нужна — стрелка становится прямой (`rl` вправо, `tt`
-    иначе). Любое другое изменение геометрии (новый излом, другая сторона
-    крепления) — невалидный шаг сжатия: каноническая ломаная замороженного
-    типа даёт диагональ или задевает бокс, и сдвиг отбрасывает `valid_grid`.
+    иначе). Это же — для Z-стрелки (тип ...+'z', A15). Любое другое
+    изменение геометрии (новый излом, другая сторона крепления) —
+    невалидный шаг сжатия: каноническая ломаная замороженного типа даёт
+    диагональ или задевает бокс, и сдвиг отбрасывает `valid_grid`.
     """
     t = fd['type']
     if fd.get('from_boundary'):
         return t                   # ветка пограничного события — своя форма
     cs, rs = pos[fd['src']]
     ct, rt = pos[fd['tgt']]
-    if t in ('bl', 'tl', 'rb', 'rt', 'br') and rs == rt:
+    if (t in ('bl', 'tl', 'rb', 'rt', 'br') or t.endswith('z')) and rs == rt:
         return 'rl' if cs < ct else 'tt'
     return t
 
@@ -1568,9 +1732,13 @@ def grid_flow_type(fd, pos):
 def grid_waypoints(fd, t, boxes, ys, pos):
     """Ломаная стрелки типа t (формулы A8-A9); t — из grid_flow_type.
 
+    Z-тип (A15, ...+'z') — своя ломаная (`z_waypoints`): выход из бокового
+    джойнта, вертикаль по середине свободного коридора, вход в джойнт.
     Нулевые отрезки (совпавшие соседние точки) убираются: если последний
     отрезок стал равен нулю — он просто исчезает.
     """
+    if t.endswith('z'):
+        return z_waypoints(fd, t, boxes)
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
     last = handle(tgt, t[1])
@@ -2439,17 +2607,17 @@ def plate_size(text):
     return w, h, lines
 
 
-def text_lines(text, max_w, char_w=None):
+def text_lines(text, max_w):
     """Строки текста, свёрнутые по ширине max_w (перенос по словам).
 
-    Слово не рвётся; cap — сколько символов влезает в max_w (char_w —
-    ширина символа, по умолчанию CHAR_W метрики подписей).
-    Для имени задачи внутри фигуры: max_w = ширина фигуры − 2·TEXT_PAD.
+    Слово не рвётся; cap — сколько символов влезает в max_w по общей
+    метрике текста (CHAR_W). Для имени задачи внутри фигуры:
+    max_w = ширина фигуры − 2·TEXT_PAD.
     """
     words = text.split()
     if not words:
         return []
-    cap = max(1, int(max_w / (char_w or CHAR_W)))
+    cap = max(1, int(max_w / CHAR_W))
     return wrap_words(words, cap)
 
 
@@ -2934,7 +3102,7 @@ def flow_type_geo(fd, boxes):
     геометрию стрелки; единственное допустимое изменение — удаление
     вертикального звена, когда концы легли на одну горизонталь (центры
     боксов совпали по y) — стрелка становится прямой (`rl` вправо, `tt`
-    иначе).
+    иначе). Это же — для Z-стрелки (тип ...+'z', A15).
     """
     t = fd['type']
     if fd.get('from_boundary'):
@@ -2942,7 +3110,8 @@ def flow_type_geo(fd, boxes):
     bs, bt = boxes[fd['src']], boxes[fd['tgt']]
     cy_s = bs[1] + bs[3] / 2.0
     cy_t = bt[1] + bt[3] / 2.0
-    if t in ('bl', 'tl', 'rb', 'rt', 'br') and abs(cy_s - cy_t) < EPS:
+    if (t in ('bl', 'tl', 'rb', 'rt', 'br') or t.endswith('z')) \
+            and abs(cy_s - cy_t) < EPS:
         return 'rl' if (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) else 'tt'
     return t
 
@@ -2950,6 +3119,8 @@ def flow_type_geo(fd, boxes):
 def waypoints_geo(fd, t, boxes):
     """Ломаная типа t по боксам (формулы A8–A9); нулевые отрезки убираются.
 
+    Z-тип (A15, ...+'z') — своя ломаная (`z_waypoints`): выход из бокового
+    джойнта, вертикаль по середине свободного коридора, вход в джойнт.
     bb (обводная ветка между шлюзами): горизонталь идёт под всеми, кого
     ветка обходит, — под боксами, что пересекают её по x и стоят выше
     общего низа концов (задача между шлюзами и т.п.), — с запасом вниз
@@ -2957,6 +3128,8 @@ def waypoints_geo(fd, t, boxes):
     ячейки, но не меньше клиренса шага 8 (линия не ближе SPACE к чужому
     боксу — иначе геометрия невалидна и сжатие полос не идёт).
     """
+    if t.endswith('z'):
+        return z_waypoints(fd, t, boxes)
     src, tgt = boxes[fd['src']], boxes[fd['tgt']]
     first = handle(src, t[0])
     last = handle(tgt, t[1])
@@ -3051,6 +3224,11 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
     """Геометрия корректна (как шаг 5, плюс минимальные расстояния).
 
     * отрезки ломаных только осевые и не короче EPS_SEG;
+    * **колено стрелки — не короче запаса пространства**: у ломаной с
+      изгибом (три точки и больше) каждый отрезок не короче space —
+      вэйпойнты ломаной взаимные коллайдеры, колено не схлопывается в
+      точку (иначе стрелка идёт вдоль границы своего бокса и «прилипает»
+      к элементу);
     * боксы элементов попарно не пересекаются;
     * ни один отрезок не пересекает внутренность бокса — и подходит к
       чужому (не своему концу) боксу не ближе space;
@@ -3074,6 +3252,9 @@ def valid_geo(fds, boxes, flows, arts=(), space=SPACE, attached=None):
             if _seg_orient(p, q) in (None, 'd') \
                     or abs(p[0] - q[0]) + abs(p[1] - q[1]) < EPS_SEG:
                 return 'segment ' + fl['id']
+            if len(wps) > 2 \
+                    and abs(p[0] - q[0]) + abs(p[1] - q[1]) < space - EPS:
+                return 'knee ' + fl['id']
     ids = list(boxes)
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
@@ -4071,7 +4252,7 @@ def pool_name_extent(name):
     POOL_LABEL_LINES строк (шапка шириной POOL_HEADER вмещает
     POOL_HEADER / LINE_H строк). Имя набивается в это число строк жадно
     (слово не рвётся) при наименьшей ёмкости строки; длина — самая длинная
-    строка по метрике подписей шага 7 (CHAR_W).
+    строка по общей метрике текста (CHAR_W).
     """
     words = (name or '').split()
     if not words:

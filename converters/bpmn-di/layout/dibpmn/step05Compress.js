@@ -10,7 +10,7 @@ import {
 } from './geometry.js';
 import { attachBox, offsets } from './grid.js';
 import { requiredCell } from './ring.js';
-import { handle } from './step04Flows.js';
+import { handle, zWaypoints } from './step04Flows.js';
 
 /** Тип стрелки — заморожен с шага 4: сжатие геометрию стрелки не меняет. */
 export function gridFlowType(fd, pos) {
@@ -18,15 +18,19 @@ export function gridFlowType(fd, pos) {
   if (fd.from_boundary) return t;                 // ветка пограничного события
   const [ cs, rs ] = pos.get(fd.src);
   const [ ct, rt ] = pos.get(fd.tgt);
-  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br') &&
-      rs === rt) {
+  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br' ||
+       t.endsWith('z')) && rs === rt) {
     return cs < ct ? 'rl' : 'tt';                 // вертикальное звено не нужно
   }
   return t;
 }
 
-/** Ломаная стрелки типа `t` (формулы A8–A9); нулевые отрезки убираются. */
+/**
+ * Ломаная стрелки типа `t` (формулы A8–A9); нулевые отрезки убираются.
+ * Z-тип (A15, ...+'z') — своя ломаная (`zWaypoints`).
+ */
 export function gridWaypoints(fd, t, boxes, ys, pos) {
+  if (t.endsWith('z')) return zWaypoints(fd, t, boxes);
   const src = boxes.get(fd.src), tgt = boxes.get(fd.tgt);
   const first = handle(src, t[0]);
   const last = handle(tgt, t[1]);

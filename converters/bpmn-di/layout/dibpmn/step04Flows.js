@@ -3,10 +3,10 @@
 // `resolve_artifacts` исходника.
 
 import {
-  ARTIFACT_GAP, ARTIFACT_RING, EPS, SPACE, VISUAL_INDENT,
+  ARTIFACT_GAP, ARTIFACT_RING, EPS, EPS_SEG, SPACE, VISUAL_INDENT,
 } from './constants.js';
 import {
-  rectSegDist, rectsOverlap, segCrossesRect,
+  rectSegDist, rectsOverlap, segCrossesRect, segHitsRect, segOrient,
 } from './geometry.js';
 import { elementCenter, gridCoords, itemBoxes, offsets } from './grid.js';
 import { Ring, artifactRects, requiredCell } from './ring.js';
@@ -125,7 +125,188 @@ export function routeSequenceFlows(diagram, grid, items, widths, heights) {
       name: f.name || '', type: aType,
     });
   }
+  const attached = new Map();
+  for (const it of items) {
+    if (it.attached) attached.set(it.id, it.attached);
+  }
+  resolvePortConflicts(out, diagram, boxes, attached);   // A15
   return out;
+}
+
+// --- A15. Порт: вход и выход на одной стороне -------------------------------
+
+/**
+ * A15: X вертикали Z-стрелки — середина свободного коридора у выхода.
+ *
+ * Коридор — от точки выхода вбок до ближайшего препятствия на пути
+ * вертикали (бокс, пересекающий её по y: его ближняя к источнику сторона)
+ * или до края цели. Выход направо — коридор вправо от правого края
+ * источника (до левого края цели), налево — влево от левого края.
+ * `null` — коридора нет (край цели не дальше края источника).
+ */
+export function zBendX(side, first, last, srcId, tgtId, boxes) {
+  const y0 = Math.min(first[1], last[1]);
+  const y1 = Math.max(first[1], last[1]);
+  let lo, hi;
+  if (side === 'r') {
+    lo = first[0];
+    hi = last[0];
+    if (hi <= lo + EPS) return null;
+    for (const [ bid, b ] of boxes) {
+      if (bid === srcId || bid === tgtId) continue;
+      if (b[1] + EPS < y1 && b[1] + b[3] > y0 + EPS &&
+          b[0] > lo + EPS && b[0] < hi) {
+        hi = b[0];
+      }
+    }
+  } else {                                        // 'l'
+    lo = last[0];
+    hi = first[0];
+    if (hi <= lo + EPS) return null;
+    for (const [ bid, b ] of boxes) {
+      if (bid === srcId || bid === tgtId) continue;
+      if (b[1] + EPS < y1 && b[1] + b[3] > y0 + EPS &&
+          b[0] + b[2] > lo && b[0] + b[2] < hi - EPS) {
+        lo = b[0] + b[2];
+      }
+    }
+  }
+  return (lo + hi) / 2.0;
+}
+
+/**
+ * A15: ломаная Z-стрелки: тип `t` — выход (r/l), вход, 'z' (лишнее звено).
+ * Выход из бокового джойнта, вертикаль по середине свободного коридора,
+ * вход в тот же джойнт цели: `[first, (X, y_first), (X, y_last), last]`;
+ * нулевые отрезки убираются (как в `gridWaypoints`).
+ */
+export function zWaypoints(fd, t, boxes) {
+  const src = boxes.get(fd.src), tgt = boxes.get(fd.tgt);
+  const first = handle(src, t[0]);
+  const last = handle(tgt, t[1]);
+  const x = zBendX(t[0], first, last, fd.src, fd.tgt, boxes);
+  const wps = x === null ? [ first, last ]
+    : [ first, [ x, first[1] ], [ x, last[1] ], last ];
+  const out = [ wps[0] ];
+  for (const p of wps.slice(1)) {
+    const prev = out[out.length - 1];
+    if (Math.abs(p[0] - prev[0]) < EPS_SEG &&
+        Math.abs(p[1] - prev[1]) < EPS_SEG) {
+      continue;
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * A15: кандидат ломаной стрелки геометрически корректен (как `validGeo`).
+ * Отрезки осевые; внутренность боксов (всех — и своих концов тоже) не
+ * пересекается; к чужим боксам (кроме своих концов и их пограничных
+ * событий) — не ближе `SPACE`; колено ломаной с изгибом — не короче
+ * `SPACE`. Те же требования, что у `validGeo` шага 8: иначе геометрия
+ * шага 4 не пройдёт его проверку, и сжатие полос не пойдёт.
+ */
+export function routeOk(fd, wps, boxes, attached = new Map()) {
+  const att = attached || new Map();
+  const skip = new Set([ fd.src, fd.tgt, att.get(fd.src), att.get(fd.tgt) ]);
+  for (const id of att.keys()) skip.add(id);
+  for (let i = 0; i + 1 < wps.length; i += 1) {
+    const p = wps[i], q = wps[i + 1];
+    const o = segOrient(p, q);
+    if (o === null || o === 'd') return false;
+    if (wps.length > 2 &&
+        Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < SPACE - EPS) {
+      return false;
+    }
+    for (const [ bid, box ] of boxes) {
+      if (segHitsRect(p, q, box)) return false;
+      if (!skip.has(bid) && rectSegDist(box, p, q) < SPACE - EPS) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * A15: порт элемента — не вход и выход разом.
+ *
+ * Если на сторону элемента входит стрелка (её последняя точка — хендл
+ * стороны) и с той же стороны выходит другая (первая точка — тот же
+ * хендл), выходящая стрелка уходит из бокового джойнта в сторону цели:
+ * правого, если цель правее источника, иначе левого. Кандидаты — первый
+ * подошедший (геометрия корректна по `routeOk`, порт выхода не занят
+ * входом другой стрелки):
+ *   1) тот же джойнт входа цели, +1 звено — Z-ломаная: вбок от выхода,
+ *      вертикаль по середине свободного коридора, вбок в джойнт входа
+ *      (тип s+t+'z', s ∈ {r, l}, t ∈ {l, r});
+ *   2) ближний вертикальный джойнт цели — низ, если цель выше, верх,
+ *      если ниже: вбок, вертикаль — без лишнего звена (тип rb/rt);
+ * затем то же от противоположного бокового джойнта. Не подошёл ни один
+ * кандидат — остаётся прежняя ломаная.
+ *
+ * Правка — только здесь, на шаге 4: геометрия стрелки выбирается один раз
+ * и дальше (шаги 5, 8, 9) заморожена.
+ */
+export function resolvePortConflicts(flows, diagram, boxes, attached = new Map()) {
+  const keyOf = (p) => Math.round(p[0] * 1e4) + ':' + Math.round(p[1] * 1e4);
+  const ports = new Map();
+  const slot = (k) => {
+    let s = ports.get(k);
+    if (!s) {
+      s = { out: [], in: [] };
+      ports.set(k, s);
+    }
+    return s;
+  };
+  for (const [ fid, fl ] of flows) {
+    const wps = fl.waypoints;
+    slot(keyOf(wps[0])).out.push(fid);
+    slot(keyOf(wps[wps.length - 1])).in.push(fid);
+  }
+  const todo = [];
+  for (const uses of ports.values()) {
+    if (uses.out.length && uses.in.length) todo.push(...uses.out);
+  }
+  for (const fid of todo) {
+    const fl = flows.get(fid);
+    const f = diagram.flows.get(fid);
+    const srcId = f.source, tgtId = f.target;
+    const sb = boxes.get(srcId), tb = boxes.get(tgtId);
+    const entry = fl.type[1];
+    const side = (tb[0] + tb[2] / 2.0) > (sb[0] + sb[2] / 2.0) ? 'r' : 'l';
+    const near = (tb[1] + tb[3] / 2.0) < (sb[1] + sb[3] / 2.0) ? 'b' : 't';
+    const cands = [];
+    for (const s of [ side, side === 'r' ? 'l' : 'r' ]) {
+      if (entry === 'l' || entry === 'r') cands.push(s + entry + 'z');
+      cands.push(s + near);
+    }
+    const fd = { src: srcId, tgt: tgtId };
+    for (const nt of cands) {
+      const hp = handle(sb, nt[0]);
+      const uses = ports.get(keyOf(hp));
+      if (uses && uses.in.length) continue;        // порт выхода занят входом
+      let wps;
+      if (nt.endsWith('z')) {
+        wps = zWaypoints(fd, nt, boxes);
+      } else {
+        const first = handle(sb, nt[0]);
+        const last = handle(tb, nt[1]);
+        const raw = [ first, [ last[0], first[1] ], last ];
+        wps = raw.filter((p, i) => i === 0 ||
+          Math.abs(p[0] - raw[i - 1][0]) > EPS ||
+          Math.abs(p[1] - raw[i - 1][1]) > EPS);
+      }
+      if (wps.length >= 2 && routeOk(fd, wps, boxes, attached)) {
+        fl.type = nt;
+        fl.waypoints = wps;
+        fl.label = [
+          wps[0][0] + VISUAL_INDENT / 2.0,
+          wps[0][1] + VISUAL_INDENT / 2.0,
+        ];
+        break;
+      }
+    }
+  }
 }
 
 /** Габарит артефакта мешает линиям: пересекают или подходят ближе `space`. */
