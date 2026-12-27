@@ -3,12 +3,12 @@
 // `_elem_at`, `_analyze`, `h_pass`, `v_pass`, `compress`.
 
 import {
-  EPS, MIN_SIZE, VISUAL_INDENT,
+  EPS, MIN_SIZE, SPACE, VISUAL_INDENT,
 } from './constants.js';
 import {
-  flowsClashes, rectsOverlap, segHitsRect, segOrient,
+  flowsClashesWps, rectsOverlap, segHitsRect, segOrient,
 } from './geometry.js';
-import { attachBox, offsets } from './grid.js';
+import { attachBox, boundarySlots, offsets } from './grid.js';
 import { requiredCell } from './ring.js';
 import { handle, zWaypoints } from './step04Flows.js';
 
@@ -18,8 +18,7 @@ export function gridFlowType(fd, pos) {
   if (fd.from_boundary) return t;                 // ветка пограничного события
   const [ cs, rs ] = pos.get(fd.src);
   const [ ct, rt ] = pos.get(fd.tgt);
-  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br' ||
-       t.endsWith('z')) && rs === rt) {
+  if (fd.turn && rs === rt) {
     return cs < ct ? 'rl' : 'tt';                 // вертикальное звено не нужно
   }
   return t;
@@ -47,7 +46,8 @@ export function gridWaypoints(fd, t, boxes, ys, pos) {
     wps = [ first, last ];
   }
   const out = [ wps[0] ];
-  for (const p of wps.slice(1)) {
+  for (let k = 1; k < wps.length; k += 1) {
+    const p = wps[k];
     const prev = out[out.length - 1];
     if (Math.abs(p[0] - prev[0]) < EPS && Math.abs(p[1] - prev[1]) < EPS) {
       continue;                                   // нулевой отрезок
@@ -70,9 +70,12 @@ export function deriveGrid(state) {
     const cy = (ys[ri] + ys[ri + 1]) / 2.0;
     boxes.set(it.id, [ cx - it.w / 2.0, cy - it.h / 2.0, it.w, it.h ]);
   }
+  const slots = att.size ? boundarySlots(state.items) : null;
   for (const it of state.items) {                 // пограничное — у хозяина
     if (att.has(it.id)) {
-      boxes.set(it.id, attachBox(boxes.get(att.get(it.id)), it.w, it.h));
+      const [ slot, count ] = slots.get(it.id);
+      boxes.set(it.id, attachBox(boxes.get(att.get(it.id)), it.w, it.h,
+        slot, count));
     }
   }
   const flows = [];
@@ -93,36 +96,95 @@ export function deriveGrid(state) {
 
 /**
  * Схема корректна: отрезки только осевые (без диагоналей), боксы элементов не
- * пересекаются, ни один отрезок не пересекает внутренность бокса элемента.
+ * пересекаются, ни один отрезок не пересекает внутренность бокса элемента;
+ * у ломаной с изгибом (3 точки и больше) каждый отрезок не короче SPACE —
+ * колено не схлопывается (то же требование, что у `validGeo` шага 8: иначе
+ * геометрия шага 5 не пройдёт его проверку и полосное сжатие не пойдёт).
  */
 export function validGrid(state, boxes, flows) {
-  for (const fl of flows) {
-    const wps = fl.waypoints;
+  const wpsList = new Array(flows.length);
+  for (let i = 0; i < flows.length; i += 1) wpsList[i] = flows[i].waypoints;
+  return validGridWps(state, boxes, wpsList);
+}
+
+export function validGridWps(state, boxes, wpsList) {
+  for (let f = 0; f < wpsList.length; f += 1) {
+    const wps = wpsList[f];
     for (let i = 0; i + 1 < wps.length; i += 1) {
       const o = segOrient(wps[i], wps[i + 1]);
       if (o === null || o === 'd') return false;  // нулевой/диагональный отрезок
+      if (wps.length > 2 &&
+          Math.abs(wps[i][0] - wps[i + 1][0]) +
+          Math.abs(wps[i][1] - wps[i + 1][1]) < SPACE - EPS) {
+        return false;                               // колено короче SPACE
+      }
     }
   }
-  const ids = [ ...boxes.keys() ];
+  const bIds = [], bR = [], bX0 = [], bY0 = [], bX1 = [], bY1 = [];
+  for (const [ id, b ] of boxes) {
+    bIds.push(id); bR.push(b);
+    bX0.push(b[0]); bY0.push(b[1]);
+    bX1.push(b[0] + b[2]); bY1.push(b[1] + b[3]);
+  }
+  const nb = bIds.length;
   const att = state.attached || new Map();
-  for (let i = 0; i < ids.length; i += 1) {
-    for (let j = i + 1; j < ids.length; j += 1) {
-      if (rectsOverlap(boxes.get(ids[i]), boxes.get(ids[j]))) {
-        if (att.get(ids[i]) === ids[j] || att.get(ids[j]) === ids[i]) continue;
+  for (let i = 0; i < nb; i += 1) {
+    for (let j = i + 1; j < nb; j += 1) {
+      if (bX0[i] + EPS < bX1[j] && bX0[j] + EPS < bX1[i] &&
+          bY0[i] + EPS < bY1[j] && bY0[j] + EPS < bY1[i]) {
+        if (att.get(bIds[i]) === bIds[j] || att.get(bIds[j]) === bIds[i]) continue;
         return false;
       }
     }
   }
-  for (const fl of flows) {
-    const wps = fl.waypoints;
+  for (let f = 0; f < wpsList.length; f += 1) {
+    const wps = wpsList[f];
     for (let i = 0; i + 1 < wps.length; i += 1) {
-      for (const box of boxes.values()) {
-        if (segHitsRect(wps[i], wps[i + 1], box)) return false;
+      const p = wps[i], q = wps[i + 1];
+      const sxlo = p[0] < q[0] ? p[0] : q[0];
+      const sxhi = p[0] < q[0] ? q[0] : p[0];
+      const sylo = p[1] < q[1] ? p[1] : q[1];
+      const syhi = p[1] < q[1] ? q[1] : p[1];
+      for (let b = 0; b < nb; b += 1) {
+        if (sxlo < bX1[b] - EPS && sxhi > bX0[b] + EPS &&
+            sylo < bY1[b] - EPS && syhi > bY0[b] + EPS &&
+            segHitsRect(p, q, bR[b])) return false;
       }
     }
   }
   return true;
 }
+
+/** Боксы и ломаные стрелок по сетке — без объектов-потоков (проверки шага 5). */
+function deriveGridWps(state) {
+  const xs = offsets(state.widths);
+  const ys = offsets(state.heights);
+  const boxes = new Map();
+  const att = state.attached || new Map();
+  for (const it of state.items) {
+    if (att.has(it.id)) continue;
+    const [ ci, ri ] = state.pos.get(it.id);
+    const cx = (xs[ci] + xs[ci + 1]) / 2.0;
+    const cy = (ys[ri] + ys[ri + 1]) / 2.0;
+    boxes.set(it.id, [ cx - it.w / 2.0, cy - it.h / 2.0, it.w, it.h ]);
+  }
+  const slots = att.size ? boundarySlots(state.items) : null;
+  for (const it of state.items) {
+    if (att.has(it.id)) {
+      const [ slot, count ] = slots.get(it.id);
+      boxes.set(it.id, attachBox(boxes.get(att.get(it.id)), it.w, it.h,
+        slot, count));
+    }
+  }
+  const wpsList = new Array(state.flow_defs.length);
+  for (let f = 0; f < state.flow_defs.length; f += 1) {
+    const fd = state.flow_defs[f];
+    const t = gridFlowType(fd, state.pos);
+    wpsList[f] = gridWaypoints(fd, t, boxes, ys, state.pos);
+  }
+  return [ boxes, wpsList ];
+}
+
 
 /**
  * Начальное состояние сжатия: слоты шага 3, размеры сетки, стрелки.
@@ -152,14 +214,17 @@ export function buildState(grid, items, diagram, flows, widths, heights) {
     const src = f.source, tgt = f.target;
     const outsS = diagram.nodes.get(src).outgoing || [];
     const outsT = diagram.nodes.get(tgt).outgoing || [];
+    const type = fl.type;
     flowDefs.push({
-      id: fid, type: fl.type, src, tgt,
+      id: fid, type, src, tgt,
       name: fl.name || '',
       gw_src: String(src).includes('Gateway'),
       gw_tgt: String(tgt).includes('Gateway'),
       first_src: outsS.length ? outsS[0] : null,
       first_tgt: outsT.length ? outsT[0] : null,
       from_boundary: attached.has(src),
+      turn: type === 'bl' || type === 'tl' || type === 'rb' || type === 'rt' ||
+            type === 'br' || type.endsWith('z'),
     });
   }
   return {
@@ -173,10 +238,13 @@ export function buildState(grid, items, diagram, flows, widths, heights) {
 function recalc(sizes, pos, req, axis, changed) {
   const out = sizes.slice();
   const idx = axis === 'h' ? 0 : 1;
-  for (const k of changed) out[k] = MIN_SIZE;
+  const c0 = changed[0], c1 = changed[1];
+  for (let k = 0; k < changed.length; k += 1) out[changed[k]] = MIN_SIZE;
   for (const [ iid, cell ] of pos) {
-    if (changed.includes(cell[idx])) {
-      out[cell[idx]] = Math.max(out[cell[idx]], req.get(iid)[idx]);
+    const c = cell[idx];
+    if (c === c0 || c === c1) {
+      const need = req.get(iid)[idx];
+      if (need > out[c]) out[c] = need;
     }
   }
   return out;
@@ -212,13 +280,13 @@ export function tryStep(state, eid, axis) {
   } else {
     nxt.heights = recalc(state.heights, pos, state.req, 'v', changed);
   }
-  const [ boxes, flows ] = deriveGrid(nxt);
-  if (!validGrid(nxt, boxes, flows)) return null;
+  const [ boxes, wpsList ] = deriveGridWps(nxt);
+  if (!validGridWps(nxt, boxes, wpsList)) return null;
   let base = state.clash;
   if (base === undefined) {                       // столкновения текущего состояния
-    base = flowsClashes(deriveGrid(state)[1]);
+    base = flowsClashesWps(deriveGridWps(state)[1]);
   }
-  const clash = flowsClashes(flows);
+  const clash = flowsClashesWps(wpsList);
   if (clash > base) return null;                  // сдвиг добавил пересечений линий
   nxt.clash = clash;
   return nxt;

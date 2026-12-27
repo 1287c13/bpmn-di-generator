@@ -1270,12 +1270,44 @@ def element_box(it, grid, widths, heights):
     return (cx - it['w'] / 2.0, cy - it['h'] / 2.0, it['w'], it['h'])
 
 
-def attach_box(host_box, w, h):
-    """Габарит пограничного события: центр — на нижней стороне хозяина,
-    в BOUNDARY_INSET от его правого угла (круг на границе задачи, как в
-    исходных схемах bpmn.io). Своей ячейки у события нет."""
+def boundary_slots(items):
+    """Место граничного события в ряду граничных событий своего хозяина.
+
+    Возвращает {id события: (номер, всего)}. Номер — порядок объявления
+    (порядок items = порядок XML); у хозяина с одним граничным событием —
+    (0, 1). Несколько граничных событий одного хозяина разводятся по его
+    нижней стороне равномерно (`attach_box`).
+    """
+    total = {}
+    for it in items:
+        if it.get('attached'):
+            host = it['attached']
+            total[host] = total.get(host, 0) + 1
+    seen = {}
+    out = {}
+    for it in items:
+        if it.get('attached'):
+            host = it['attached']
+            slot = seen.get(host, 0)
+            seen[host] = slot + 1
+            out[it['id']] = (slot, total[host])
+    return out
+
+
+def attach_box(host_box, w, h, slot=0, count=1):
+    """Габарит пограничного события: центр — на нижней стороне хозяина.
+
+    Один граничный — в BOUNDARY_INSET от его правого угла (круг на границе
+    задачи, как в исходных схемах bpmn.io). Несколько граничных событий
+    одного хозяина — равномерно по нижней стороне: первое (порядок XML) у
+    правого угла, последнее — у левого (тот же BOUNDARY_INSET), остальные
+    на равных интервалах. Своей ячейки у события нет."""
     hx, hy, hw, hh = host_box
-    cx = hx + hw - BOUNDARY_INSET
+    if count > 1:
+        span = hw - 2.0 * BOUNDARY_INSET
+        cx = hx + hw - BOUNDARY_INSET - slot * span / (count - 1)
+    else:
+        cx = hx + hw - BOUNDARY_INSET
     cy = hy + hh
     return (cx - w / 2.0, cy - h / 2.0, w, h)
 
@@ -1287,10 +1319,12 @@ def item_boxes(items, grid, widths, heights):
     for it in items:
         if not it.get('attached'):
             boxes[it['id']] = element_box(it, grid, widths, heights)
+    slots = boundary_slots(items)
     for it in items:
         if it.get('attached'):
+            slot, count = slots[it['id']]
             boxes[it['id']] = attach_box(boxes[it['attached']],
-                                         it['w'], it['h'])
+                                         it['w'], it['h'], slot, count)
     return boxes
 
 
@@ -1871,10 +1905,12 @@ def derive_grid(state):
         cy = (ys[ri] + ys[ri + 1]) / 2.0
         boxes[it['id']] = (cx - it['w'] / 2.0, cy - it['h'] / 2.0,
                            it['w'], it['h'])
+    slots = boundary_slots(state['items']) if att else {}
     for it in state['items']:          # пограничное — на границе хозяина
         if it['id'] in att:
+            slot, count = slots[it['id']]
             boxes[it['id']] = attach_box(boxes[att[it['id']]],
-                                         it['w'], it['h'])
+                                         it['w'], it['h'], slot, count)
     flows = []
     for fd in state['flow_defs']:
         t = grid_flow_type(fd, state['pos'])
@@ -1891,13 +1927,19 @@ def derive_grid(state):
 def valid_grid(state, boxes, flows):
     """Схема корректна: отрезки только осевые (без диагоналей), боксы
     элементов не пересекаются, ни один отрезок не пересекает внутренность
-    бокса элемента."""
+    бокса элемента; у ломаной с изгибом (3 точки и больше) каждый отрезок
+    не короче SPACE — колено не схлопывается (то же требование, что у
+    valid_geo шага 8: иначе геометрия шага 5 не пройдёт его проверку и
+    полосное сжатие не пойдёт)."""
     for fl in flows:
         wps = fl['waypoints']
         for p, q in zip(wps, wps[1:]):
             o = _seg_orient(p, q)
             if o in (None, 'd'):
                 return False            # нулевой/диагональный отрезок
+            if len(wps) > 2 \
+                    and abs(p[0] - q[0]) + abs(p[1] - q[1]) < SPACE - EPS:
+                return False            # колено короче запаса пространства
     ids = list(boxes)
     att = state.get('attached', {})
     for i in range(len(ids)):
@@ -2292,24 +2334,78 @@ def _overlap_len(p, q, avoid):
     return tot
 
 
-def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid):
+def _label_len(p, q, labels):
+    """Длина осевого отрезка p–q внутри подписей — мягких препятствий."""
+    tot = 0.0
+    vertical = abs(p[0] - q[0]) < EPS
+    a0, a1 = (p[1], q[1]) if p[1] <= q[1] else (q[1], p[1])
+    b0, b1 = (p[0], q[0]) if p[0] <= q[0] else (q[0], p[0])
+    for rx, ry, rw, rh in labels:
+        if vertical:
+            if not (rx + EPS < p[0] < rx + rw - EPS):
+                continue
+            lo, hi = max(a0, ry), min(a1, ry + rh)
+        else:
+            if not (ry + EPS < p[1] < ry + rh - EPS):
+                continue
+            lo, hi = max(b0, rx), min(b1, rx + rw)
+        if hi > lo:
+            tot += hi - lo
+    return tot
+
+
+def _port_xs(obs, grid_x, lo, hi, base=None):
+    """Положения створа вдоль стороны элемента — сетка x в диапазоне [lo, hi].
+
+    Створ элемента — не точка: в обходе линия выходит из любого места
+    стороны выхода и входит в любое место стороны входа (створ по умолчанию —
+    `route_ports`, base). Кандидаты — края диапазона, оси полос схемы
+    (grid_x) и стороны чужих боксов ± BAND.
+    """
+    if hi < lo:
+        lo, hi = hi, lo
+    cand = set(grid_x)
+    cand.update((lo, hi))
+    if base is not None:
+        cand.add(base)
+    for b in obs.values():
+        cand.add(b[0] - BAND)
+        cand.add(b[0] + b[2] + BAND)
+    return sorted(v for v in cand if lo - EPS <= v <= hi + EPS)
+
+
+def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid, labels=(),
+                   grid_x=(), grid_y=(), start_xs=None, goal_xs=None,
+                   solid=()):
     """Поиск обходного пути по сетке Ханана (Дейкстра по (узел, направление)).
 
-    obs — {id: бокс} препятствия; xs/ys — оси: створы и стороны препятствий
-    ± BAND. Блокировки предрасчитываются по сетке (точки внутри боксов, шаги,
-    пересекающие бокс), поиск — по состояниям (узел, направление входа),
-    стоимость — длина + штраф за излом + штраф за наложение (avoid).
-    Возвращает waypoints или None.
+    obs — {id: бокс} препятствия; линия держит зазор BAND до чужих боксов:
+    блокируются боксы, раздвинутые на BAND, оси сетки — их стороны ± BAND
+    (и линии полос схемы grid_x/grid_y — границы дорожек и пулов: по
+    построению свободны). solid — прямоугольники-препятствия без зазора:
+    свои концы линии и рамка «чёрного ящика» (край — цель линии).
+    labels — подписи: не препятствия, а штраф за пересечение (DETOUR_OVERLAP
+    за пиксель). Створ скользит по стороне: start_xs — допустимые x выхода,
+    goal_xs — допустимые x входа (по умолчанию створы xs0/xt); сдвиг створа
+    стоит |dx|. Стоимость — длина + штраф за излом + штраф за наложение
+    (avoid). Возвращает waypoints или None.
     """
-    xs = sorted({xs0, xt} | {v for b in obs.values()
-                             for v in (b[0] - BAND, b[0] + b[2] + BAND)})
-    ys = sorted({ys0, yt} | {v for b in obs.values()
-                             for v in (b[1] - BAND, b[1] + b[3] + BAND)})
+    start_xs = list(start_xs) if start_xs else [xs0]
+    goal_xs = list(goal_xs) if goal_xs else [xt]
+    xs = sorted({xs0, xt} | set(start_xs) | set(goal_xs) | set(grid_x)
+                | {v for b in obs.values()
+                   for v in (b[0] - BAND, b[0] + b[2] + BAND)})
+    ys = sorted({ys0, yt} | set(grid_y)
+                | {v for b in obs.values()
+                   for v in (b[1] - BAND, b[1] + b[3] + BAND)})
     nx, ny = len(xs), len(ys)
     okp = [[True] * ny for _ in range(nx)]        # точка вне боксов
     hok = [[True] * (nx - 1) for _ in range(ny)]  # шаг по x (i → i+1)
     vok = [[True] * ny for _ in range(nx)]        # шаг по y (j → j+1)
-    for bx, by, bw, bh in obs.values():
+    blocks = [(b[0] - BAND, b[1] - BAND, b[2] + 2 * BAND, b[3] + 2 * BAND)
+              for b in obs.values()]
+    blocks.extend(solid)
+    for bx, by, bw, bh in blocks:
         i0 = bisect.bisect_right(xs, bx + EPS)
         i1 = bisect.bisect_left(xs, bx + bw - EPS)
         j0 = bisect.bisect_right(ys, by + EPS)
@@ -2318,22 +2414,35 @@ def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid):
             row = okp[i]
             for j in range(j0, j1):
                 row[j] = False
-        ii0 = max(0, bisect.bisect_right(xs, bx + EPS) - 1)
-        ii1 = min(nx - 2, bisect.bisect_left(xs, bx + bw - EPS) - 1)
+        ii0 = max(0, i0 - 1)
+        ii1 = min(nx - 2, i1 - 1)
         for j in range(j0, j1):
             row = hok[j]
             for i in range(ii0, ii1 + 1):
                 row[i] = False
-        jj0 = max(0, bisect.bisect_right(ys, by + EPS) - 1)
-        jj1 = min(ny - 2, bisect.bisect_left(ys, by + bh - EPS) - 1)
+        jj0 = max(0, j0 - 1)
+        jj1 = min(ny - 2, j1 - 1)
         for i in range(i0, i1):
             col = vok[i]
             for j in range(jj0, jj1 + 1):
                 col[j] = False
     xi = {v: i for i, v in enumerate(xs)}
     yi = {v: j for j, v in enumerate(ys)}
-    sx, sy = xi[xs0], yi[ys0]
-    gx, gy = xi[xt], yi[yt]
+    gy = yi[yt]
+    goals = {(xi[x], gy, last) for x in goal_xs}
+    goal_i = {g[0] for g in goals}
+
+    def ahead(xv, yv):
+        """Эвристика: до ближайшего допустимого x цели плюс |y − yt|."""
+        k = bisect.bisect_left(goal_xs, xv)
+        dist = None
+        for kk in (k - 1, k):
+            if 0 <= kk < len(goal_xs):
+                d = abs(goal_xs[kk] - xv)
+                if dist is None or d < dist:
+                    dist = d
+        return (dist or 0.0) + abs(yv - yt)
+
 
     def step(i, j, d):
         if d == 0:                       # +x
@@ -2348,16 +2457,22 @@ def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid):
         nj = j - 1                       # -y (вверх)
         return (i, nj) if nj >= 0 and okp[i][nj] and vok[i][nj] else None
 
-    start = (sx, sy, -1)
-    best = {start: 0.0}
+    best = {}
     prev = {}
-    heap = [(abs(xs0 - xt) + abs(ys0 - yt), 0.0, sx, sy, -1)]
+    heap = []
+    for x in start_xs:
+        i, j = xi[x], yi[ys0]
+        if not okp[i][j]:
+            continue
+        c0 = abs(x - xs0)               # сдвиг створа источника
+        best[(i, j, -1)] = c0
+        heapq.heappush(heap, (c0 + ahead(xs[i], ys[j]), c0, i, j, -1))
     goal = None
     while heap:
         f, cost, i, j, d = heapq.heappop(heap)
         if cost > best.get((i, j, d), 1e18) + EPS:
             continue
-        if (i, j) == (gx, gy) and d == last:
+        if (i, j, d) in goals:
             goal = (i, j, d)
             break
         for nd in ((first,) if d == -1 else range(4)):
@@ -2371,20 +2486,25 @@ def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid):
             if avoid:
                 add += DETOUR_OVERLAP * _overlap_len(
                     (xs[i], ys[j]), (xs[ni], ys[nj]), avoid)
+            if labels:
+                add += DETOUR_OVERLAP * _label_len(
+                    (xs[i], ys[j]), (xs[ni], ys[nj]), labels)
+            if nd == last and nj == gy and ni in goal_i:
+                add += abs(xs[ni] - xt)     # сдвиг створа цели
             ncost = cost + add
             if ncost < best.get((ni, nj, nd), 1e18) - EPS:
                 best[(ni, nj, nd)] = ncost
                 prev[(ni, nj, nd)] = (i, j, d)
-                h = abs(xs[ni] - xt) + abs(ys[nj] - yt)
-                heapq.heappush(heap, (ncost + h, ncost, ni, nj, nd))
+                heapq.heappush(heap, (ncost + ahead(xs[ni], ys[nj]),
+                                      ncost, ni, nj, nd))
     if goal is None:
         return None
     path = []
     cur = goal
-    while cur != start:
+    while cur in prev:
         path.append((xs[cur[0]], ys[cur[1]]))
         cur = prev[cur]
-    path.append((xs0, ys0))
+    path.append((xs[cur[0]], ys[cur[1]]))
     path.reverse()
     out = [path[0]]
     for p in path[1:]:
@@ -2401,19 +2521,25 @@ def _detour_search(obs, xs0, ys0, xt, yt, first, last, avoid):
     return res if len(res) >= 2 else None
 
 
-def route_detour(src_id, tgt_id, boxes, through=(), avoid=()):
+def route_detour(src_id, tgt_id, boxes, through=(), avoid=(), labels=(),
+                 grid_x=(), grid_y=()):
     """Обходной маршрут «створ → ... → створ» — перебор по сетке Ханана.
 
     Случай сложный: прямой коридор не нашёлся (`message_route` не нашёл
     уровня Y). Путь ищется перебором с анализом коллизий: узлы — пересечения
-    осей «стороны препятствий ± BAND» и створов; переход — по свободному
-    отрезку (внутренность боксов не пересекается; собственные концы — тоже
-    препятствия); стоимость — длина + штраф за излом + штраф за наложение
-    на уже проложенные линии (avoid); поиск — Дейкстра по состояниям
-    (узел, направление входа). Первый отрезок — из створа источника наружу
-    (вниз, если цель ниже или на уровне; вверх, если выше), последний —
-    в створ цели снаружи. through — рамки, которые линия проходит (вложенные
-    структуры: элемент внутри подпроцесса).
+    осей «стороны препятствий ± BAND», линий полос схемы (grid_x/grid_y —
+    границы дорожек и пулов: по построению свободны) и створов; переход — по
+    свободному отрезку (внутренность боксов не пересекается, до чужих боксов
+    — зазор BAND; собственные концы — тоже препятствия); стоимость — длина +
+    штраф за излом + штраф за наложение на уже проложенные линии (avoid) +
+    штраф за пересечение подписей (labels: подпись — мягкий коллидер, не
+    препятствие); поиск — Дейкстра по состояниям (узел, направление входа).
+    Створ скользит по стороне элемента: выйти можно из любого места стороны
+    выхода, войти — в любое место стороны входа (`_port_xs`; сдвиг от
+    канонического створа стоит |dx|). Первый отрезок — из створа источника
+    наружу (вниз, если цель ниже или на уровне; вверх, если выше), последний
+    — в створ цели снаружи. through — рамки, которые линия проходит
+    (вложенные структуры: элемент внутри подпроцесса).
 
     Сначала поиск в окне «габарит створов ± 2·BAND» (препятствия вне окна
     не мешают — сетка меньше и быстрее); не нашлось — полный перебор.
@@ -2421,21 +2547,59 @@ def route_detour(src_id, tgt_id, boxes, through=(), avoid=()):
     """
     xs0, ys0, xt, yt, mode = route_ports(src_id, tgt_id, boxes)
     skip = set(through)
-    obs_all = {k: v for k, v in boxes.items() if k not in skip}
+    obs_all = {k: v for k, v in boxes.items()
+               if k not in skip and k != src_id and k != tgt_id}
+    solid = (boxes[src_id], boxes[tgt_id])
     first = 2 if mode in ('down', 'level') else 3   # из створа: вниз / вверх
     last = 2 if mode == 'down' else 3               # в створ: сверху / снизу
+    sbox, tbox = boxes[src_id], boxes[tgt_id]
+    start_xs = _port_xs(obs_all, grid_x, stub_l(sbox), stub_r(sbox), xs0)
+    goal_xs = _port_xs(obs_all, grid_x, stub_l(tbox), stub_r(tbox), xt)
     pad = 2 * BAND
     near = {k: b for k, b in obs_all.items()
             if b[0] < max(xs0, xt) + pad and b[0] + b[2] > min(xs0, xt) - pad
             and b[1] < max(ys0, yt) + pad
             and b[1] + b[3] > min(ys0, yt) - pad}
-    res = _detour_search(near, xs0, ys0, xt, yt, first, last, avoid)
+    opts = {'labels': labels, 'grid_x': grid_x, 'grid_y': grid_y,
+            'start_xs': start_xs, 'goal_xs': goal_xs, 'solid': solid}
+    res = _detour_search(near, xs0, ys0, xt, yt, first, last, avoid, **opts)
     if res is not None or len(near) == len(obs_all):
         return res
-    return _detour_search(obs_all, xs0, ys0, xt, yt, first, last, avoid)
+    return _detour_search(obs_all, xs0, ys0, xt, yt, first, last, avoid, **opts)
 
 
-def message_route(src_id, tgt_id, boxes, avoid=(), drop=(), through=()):
+def _drop_route(elem_id, box_id, boxes, down, avoid=(), labels=(),
+                grid_x=(), grid_y=()):
+    """Падение на «чёрный ящик»: из створа элемента на край рамки ящика.
+
+    У чёрного ящика (участник без процесса) нет створа — линия падает на
+    его рамку со стороны элемента. Базовый маршрут — прямая вертикаль в
+    створе элемента (вниз — левый створ, вверх — правый, как `route_ports`);
+    она пересекает чужие элементы — путь ищется обходом (сетка Ханана, как
+    `route_detour`): створ элемента скользит по его стороне, конец линии —
+    любая точка края рамки ящика (не ближе PORT к углу), сама рамка —
+    препятствие без зазора (внутренность непроходима), подписи — мягкий
+    коллидер. Возвращает waypoints от элемента к ящику или None.
+    """
+    ex, ey, ew, eh = boxes[elem_id]
+    bx, by, bw, bh = boxes[box_id]
+    below = (by + bh / 2.0) > (ey + eh / 2.0)      # ящик ниже элемента
+    x0 = stub_l(boxes[elem_id]) if down else stub_r(boxes[elem_id])
+    ys0 = ey + eh if below else ey                 # край элемента к ящику
+    yt = by if below else by + bh                  # край ящика к элементу
+    first = last = 2 if below else 3
+    obs = {k: v for k, v in boxes.items() if k not in (elem_id, box_id)}
+    start_xs = _port_xs(obs, grid_x, stub_l(boxes[elem_id]),
+                        stub_r(boxes[elem_id]), x0)
+    goal_xs = _port_xs(obs, grid_x, bx + PORT, bx + bw - PORT, x0)
+    return _detour_search(obs, x0, ys0, x0, yt, first, last, avoid,
+                          labels=labels, grid_x=grid_x, grid_y=grid_y,
+                          start_xs=start_xs, goal_xs=goal_xs,
+                          solid=(boxes[elem_id], boxes[box_id]))
+
+
+def message_route(src_id, tgt_id, boxes, avoid=(), drop=(), through=(),
+                  labels=(), grid_x=(), grid_y=()):
     """Трасса message flow (и ассоциации «элемент ↔ элемент»): порты + коридор.
 
     boxes — {id: (x, y, w, h)} габариты элементов раскладки.
@@ -2444,10 +2608,15 @@ def message_route(src_id, tgt_id, boxes, avoid=(), drop=(), through=()):
     сдвигается на CONFLICT_SHIFT в сторону от источника (вниз для цели ниже
     и для цели на уровне, вверх для цели выше) — пока наложения нет.
     drop — id «чёрных ящиков» (участники без процесса): у такого конца нет
-    створа — линия не подводится к порту рамки, а падает на неё там, где
-    вышла из пула родителя: вертикаль в створе элемента (без коридора).
+    створа — линия падает на его рамку со стороны элемента (`_drop_route`:
+    прямая вертикаль в створе элемента, а пересекает она чужие элементы —
+    обход по сетке Ханана, конец — любая точка края рамки).
     through — id рамок, которые линия проходит (вложенные структуры: конец —
     элемент внутри подпроцесса, его рамка — не препятствие).
+    labels — подписи (мягкий коллидер обхода: прямоугольники подписей, мимо
+    которых линия идёт; подписи концов линии сюда не входят) — штраф за
+    пересечение, не запрет. grid_x/grid_y — линии полос схемы (границы
+    дорожек и пулов) — дополнительные свободные оси обхода.
 
     Цель на уровне (centers по вертикали равны): створы — исходящий нижний у
     источника и входящий нижний у цели (см. route_ports), коридор — полоса
@@ -2462,14 +2631,18 @@ def message_route(src_id, tgt_id, boxes, avoid=(), drop=(), through=()):
         elem_id = tgt_id if box_id == src_id else src_id
         sx, sy, sw, sh = boxes[src_id]
         tx, ty, tw, th = boxes[tgt_id]
-        ex, ey, ew, eh = boxes[elem_id]
-        bx, by, bw, bh = boxes[box_id]
         down = (ty + th / 2.0) - (sy + sh / 2.0) > EPS   # цель ниже
-        x = stub_l(boxes[elem_id]) if down else stub_r(boxes[elem_id])
-        box_below = (by + bh / 2.0) > (ey + eh / 2.0)
-        p_elem = (x, ey + eh) if box_below else (x, ey)  # край элемента к ящику
-        p_box = (x, by) if box_below else (x, by + bh)   # край ящика к элементу
-        return [p_elem, p_box] if src_id == elem_id else [p_box, p_elem]
+        wps = _drop_route(elem_id, box_id, boxes, down, avoid=avoid,
+                          labels=labels, grid_x=grid_x, grid_y=grid_y)
+        if wps is None:                    # обхода нет — прямая (как было)
+            ex, ey, ew, eh = boxes[elem_id]
+            bx, by, bw, bh = boxes[box_id]
+            x = stub_l(boxes[elem_id]) if down else stub_r(boxes[elem_id])
+            box_below = (by + bh / 2.0) > (ey + eh / 2.0)
+            p_elem = (x, ey + eh) if box_below else (x, ey)
+            p_box = (x, by) if box_below else (x, by + bh)
+            wps = [p_elem, p_box]
+        return wps if src_id == elem_id else list(reversed(wps))
     xs, ys0, xt, yt, mode = route_ports(src_id, tgt_id, boxes)
     skip = (src_id, tgt_id) + tuple(through)
     if abs(xs - xt) < EPS:
@@ -2519,7 +2692,8 @@ def message_route(src_id, tgt_id, boxes, avoid=(), drop=(), through=()):
             if not _corridor_conflict(wps2, avoid):
                 return _nudge_verticals(wps2, avoid)
         return _nudge_verticals(wps, avoid)
-    detour = route_detour(src_id, tgt_id, boxes, through, avoid)
+    detour = route_detour(src_id, tgt_id, boxes, through, avoid, labels,
+                          grid_x, grid_y)
     if detour is not None:
         return detour                      # обход препятствий (перебор)
     return [(xs, ys0), (xt, yt)]
@@ -2575,7 +2749,37 @@ def nested_boxes(items, boxes):
     return out
 
 
-def association_lines(diagram, boxes, places, avoid=(), nested=None):
+def nested_labels(items, boxes):
+    """Подписи вложенных структур в координатах родителя: [(id, бокс)].
+
+    Подписи элементов и линий внутри подпроцессов рождаются в их собственной
+    раскладке (рекурсивный `layout_structure`, своя `geom['labels']`) и в
+    геометрию родителя не входят: для линий родителя, входящих в подпроцесс
+    (`through`), они — невидимые препятствия. Функция отдаёт их в координатах
+    структуры — тем же сдвигом, что и `nested_boxes` (`SUBPROCESS_PAD` слева,
+    `SUBPROCESS_HEADER` сверху, как в DI). Рекурсивно — для вложенных
+    подпроцессов.
+    """
+    out = []
+    for it in items:
+        child = it.get('layout')
+        b = boxes.get(it['id'])
+        if not child or b is None:
+            continue
+        cx0, cy0, _x1, _y1 = content_bbox(child['geom'])
+        dx = b[0] + SUBPROCESS_PAD - cx0
+        dy = b[1] + SUBPROCESS_HEADER - cy0
+        for lab in child['geom']['labels']:
+            r = lab['rect']
+            out.append((str(lab['id']),
+                        (r[0] + dx, r[1] + dy, r[2], r[3])))
+        for lid, r in nested_labels(child['items'], child['geom']['boxes']):
+            out.append((lid, (r[0] + dx, r[1] + dy, r[2], r[3])))
+    return out
+
+
+def association_lines(diagram, boxes, places, avoid=(), nested=None,
+                      labels=()):
     """Линии ассоциаций по порядку XML: [{id, waypoints, ...}].
 
     places — {id элемента: [{'art', 'x', 'y'}, ...]} (размещение артефактов
@@ -2591,7 +2795,9 @@ def association_lines(diagram, boxes, places, avoid=(), nested=None):
       * конец — элемент внутри подпроцесса (`nested`, `nested_boxes`):
         трасса та же, но рамка контейнера проходима (through), а остальные
         вложенные элементы — препятствия; нет прямого коридора — обход
-        перебором (`route_detour`).
+        перебором (`route_detour`). Подписи вложенных структур (`labels`,
+        `nested_labels`) — мягкий коллидер обхода: линия к вложенному
+        элементу идёт мимо них (подпись своего конца штрафа не даёт).
     """
     nested = nested or {}
     out = []
@@ -2616,7 +2822,8 @@ def association_lines(diagram, boxes, places, avoid=(), nested=None):
                 or (tgt in boxes and src in nested) \
                 or (src in nested and tgt in nested):
             # конец — элемент внутри подпроцесса: рамка контейнера проходима,
-            # все вложенные элементы — препятствия (как и свои)
+            # все вложенные элементы — препятствия (как и свои); подписи
+            # вложенных структур — мягкий коллидер обхода
             view = dict(boxes)
             for nid, (nb, _fr) in nested.items():
                 view[nid] = nb
@@ -2624,7 +2831,9 @@ def association_lines(diagram, boxes, places, avoid=(), nested=None):
             for end in (src, tgt):
                 if end in nested:
                     frames |= nested[end][1]
-            wps = message_route(src, tgt, view, avoid=routed, through=frames)
+            labs = [r for lid, r in labels if lid not in (src, tgt)]
+            wps = message_route(src, tgt, view, avoid=routed, through=frames,
+                                labels=labs)
             routed.append(wps)
             out.append({'id': aid, 'waypoints': wps,
                         'p0': wps[0], 'p1': wps[-1],
@@ -2633,6 +2842,7 @@ def association_lines(diagram, boxes, places, avoid=(), nested=None):
             continue
         else:
             continue
+
         rect = None
         for pl in places.get(elem, ()):
             if pl['art']['id'] == art:
@@ -4029,7 +4239,8 @@ def geometry_geo(diagram, items, fds, boxes, places0, boxes0,
         msg = route_message_flows(diagram, bt)
         assoc = association_lines(diagram, bt, places,
                                   avoid=[f['waypoints'] for f in msg],
-                                  nested=nested_boxes(items, boxes))
+                                  nested=nested_boxes(items, boxes),
+                                  labels=nested_labels(items, boxes))
         geo = label_geo(bt, flows, msg, assoc, places)
         try:
             labels = place_labels_geo(diagram, items, geo)
@@ -4211,16 +4422,32 @@ def _frag_free(boxes, ids, arts, space):
     return True
 
 
+def _others_span(boxes, ids, arts):
+    """Горизонтальный габарит чужих — (xmin, xmax) по боксам и габаритам
+    артефактов всего, что не входит в фрагмент.
+
+    Место событийного подпроцесса обязано в него входить: створ сам по себе
+    (пересечение x-диапазона с элементом другой роли) не мешает месту
+    вылезти за край схемы — тогда схема растёт по ширине (27.12.2026).
+    """
+    rects = [b for k, b in boxes.items() if k not in ids] \
+        + [r for h, r in art_rects(arts, boxes) if h not in ids]
+    return min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
+
+
 def _place_ok(cand, boxes, x, y, fds, arts, roles, space, labels_ok,
               attached):
-    """Место фрагмента в (x, y) корректно: полоса роли, створ, зазор,
-    геометрия и подписи."""
+    """Место фрагмента в (x, y) корректно: полоса роли, габарит чужих,
+    створ, зазор, геометрия и подписи."""
     fx0, fy0, fx1, fy1 = _frag_rects(boxes, cand['ids'])
     w, h = cand['w'], cand['h']
     role, ids = cand['role'], cand['ids']
     top, bottom = _role_band(boxes, arts, roles, role)
     if y < top - EPS or y + h > bottom + EPS:
         return False
+    xmin, xmax = _others_span(boxes, ids, arts)
+    if x < xmin - EPS or x + w > xmax + EPS:
+        return False            # место вылезло за габарит чужих — схема растёт
     ox0, oy0, ox1, oy1 = cand.get('orig', (fx0, fy0, fx1, fy1))
     if not (x >= ox1 + EPS or x + w <= ox0 - EPS):
         return False
@@ -4253,7 +4480,8 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
     Фрагмент переносится целиком — **по координатам, без анализа сетки** —
     в свободное место своей дорожки (роли), лежащее **в створе чужих
     элементов**: x-диапазон места пересекается с x-диапазоном элементов
-    других дорожек — тогда схема не растёт ни по ширине, ни по высоте.
+    других дорожек и не выходит за габарит чужих по x (`_others_span`) —
+    тогда схема не растёт ни по ширине, ни по высоте.
 
     Кандидаты — от краёв чужих боксов: x — правый край чужого бокса плюс
     space (и левый минус space и ширина фрагмента), y — край чужого бокса
@@ -4262,8 +4490,9 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
     сдвигом по X — переносится только по X (схема ровнее); другие y полосы
     роли — лишь если по X места не нашлось. Перебор — по y, внутри y — по
     x возрастанию; требования к кандидату — `_place_ok` (полоса роли;
-    x-диапазон вне своего прежнего; створ чужих элементов; зазор space до
-    чужих боксов и габаритов артефактов; `valid_geo`; `labels_ok`).
+    габарит чужих по x; x-диапазон вне своего прежнего; створ чужих
+    элементов; зазор space до чужих боксов и габаритов артефактов;
+    `valid_geo`; `labels_ok`).
 
     Место ищется по той геометрии, что передана: у событийного подпроцесса
     поиск идёт дважды — по раскладке до компакции (фрагмент выводится из
@@ -4293,9 +4522,12 @@ def find_event_places(diagram, items, fds, boxes, arts, roles, space=SPACE,
             ys.add((b[1] + b[3] + space, ('below', e)))   # ниже
             ys.add((b[1] - space - h, ('above', e)))      # выше
         ys.add((top, ('band', None)))
-        # створ чужих элементов и вне своего прежнего x-диапазона
+        # створ чужих элементов, габарит чужих по x и вне своего прежнего
+        # x-диапазона
+        xmin, xmax = _others_span(boxes, ids, arts)
         xs = [(x, a) for x, a in sorted(xs)
               if (x >= fx1 + EPS or x + w <= fx0 - EPS)
+              and x >= xmin - EPS and x + w <= xmax + EPS
               and any(roles.get(e) != role and boxes[e][0] < x + w
                       and x < boxes[e][0] + boxes[e][2] for e in others)]
         # по вертикали — сначала текущее положение фрагмента (только X)
@@ -4692,26 +4924,53 @@ def route_cross_message_flows(diagram, blocks):
     элементами разных процессов и потоки на участника (пул) прокладываются
     здесь — по тем же правилам шага 6, в общей системе координат: боксы —
     элементы всех процессов, участник — его рамка (пул — конец линии, не
-    препятствие). Чёрный ящик (участник без процесса) — конец без створа:
-    линия падает на него вертикалью в створе элемента (message_route, drop).
-    Порядок — XML; уже проложенные линии (в том числе внутри процессов)
-    разводятся теми же правилами (avoid).
+    препятствие). **Подписи процессов** (шаг 7 — они уже расставлены, раньше
+    этих линий) — мягкий коллидер: не препятствие, а штраф за пересечение в
+    обходе (`labels`); подпись своего конца линии (элемента-конца) штрафа не
+    даёт — линия к элементу идёт мимо неё. **Линии полос схемы** — границы
+    дорожек и пулов — свободные оси обхода (`grid_x`/`grid_y`: содержимое
+    отстоит от них на `POOL_PAD`). Чёрный ящик (участник без процесса) —
+    конец без створа: линия падает на его рамку со стороны элемента
+    (`message_route`, drop → `_drop_route`: прямая вертикаль в створе
+    элемента, а пересекает она чужие элементы — обход по сетке Ханана).
+    Порядок — XML; уже проложенные линии (потоки сообщений, линии тока и
+    ассоциации, в том числе внутри процессов) разводятся теми же правилами
+    (avoid).
 
     Возвращает [{'id', 'waypoints', 'name', 'source', 'target'}] в порядке
     XML — только новые (не проложенные внутри процессов) потоки.
     """
     boxes = {}
+    labs = []
     routed = []
     done = set()
+    grid_x, grid_y = set(), set()
     for b in blocks:
         if b['kind'] != 'process':
             continue
         ox, oy = b['ox'], b['oy']
         for eid, box in b['layout']['geom']['boxes'].items():
             boxes[eid] = (box[0] + ox, box[1] + oy, box[2], box[3])
+        for lab in b['layout']['geom']['labels']:
+            r = lab['rect']
+            labs.append((str(lab['id']),
+                         (r[0] + ox, r[1] + oy, r[2], r[3])))
+        for lid, r in nested_labels(b['layout']['items'],
+                                    b['layout']['geom']['boxes']):
+            labs.append((lid, (r[0] + ox, r[1] + oy, r[2], r[3])))
+        for f in b['layout']['geom']['flows']:
+            routed.append([(p[0] + ox, p[1] + oy) for p in f['waypoints']])
         for f in b['layout']['geom']['msg_flows']:
             done.add(f['id'])
             routed.append([(p[0] + ox, p[1] + oy) for p in f['waypoints']])
+        for f in b['layout']['geom']['assoc']:
+            routed.append([(p[0] + ox, p[1] + oy) for p in f['waypoints']])
+        for r in b.get('shapes', {}).values():   # пул и дорожки — полосы
+            grid_x.update((r['x'], r['x'] + r['w']))
+            grid_y.update((r['y'], r['y'] + r['h']))
+            routed.append([(r['x'], r['y']), (r['x'] + r['w'], r['y']),
+                           (r['x'] + r['w'], r['y'] + r['h']),
+                           (r['x'], r['y'] + r['h']), (r['x'], r['y'])])
     pools = {}
     for b in blocks:
         if b['kind'] == 'process':
@@ -4721,6 +4980,11 @@ def route_cross_message_flows(diagram, blocks):
         else:
             r = b['rect']
             pools[b['participant']] = (r['x'], r['y'], r['w'], r['h'])
+            grid_x.update((r['x'], r['x'] + r['w']))
+            grid_y.update((r['y'], r['y'] + r['h']))
+            routed.append([(r['x'], r['y']), (r['x'] + r['w'], r['y']),
+                           (r['x'] + r['w'], r['y'] + r['h']),
+                           (r['x'], r['y'] + r['h']), (r['x'], r['y'])])
     out = []
     black = {b['participant'] for b in blocks if b['kind'] == 'box'}
     for fid, mf in diagram.message_flows.items():
@@ -4734,7 +4998,9 @@ def route_cross_message_flows(diagram, blocks):
             view[tgt] = pools[tgt]
         if src not in view or tgt not in view:
             continue
-        wps = message_route(src, tgt, view, avoid=routed, drop=black)
+        labels = [rect for lid, rect in labs if lid not in (src, tgt)]
+        wps = message_route(src, tgt, view, avoid=routed, drop=black,
+                            labels=labels, grid_x=grid_x, grid_y=grid_y)
         routed.append(wps)
         out.append({'id': fid, 'waypoints': wps,
                     'name': mf.get('name', ''),

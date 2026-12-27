@@ -6,7 +6,7 @@
 import {
   EPS, FLOW_LABEL_GAP, MAX_PASSES, OFFSET,
 } from './constants.js';
-import { rectsOverlap, segHitsRect } from './geometry.js';
+import { rectsOverlap, segBoxes, segHitsRect } from './geometry.js';
 import { offsets, placementOrder } from './grid.js';
 import { resolveArtifacts } from './step04Flows.js';
 import { deriveGrid } from './step05Compress.js';
@@ -33,14 +33,14 @@ export function geometry(state, diagram, grid, items) {
   });
 
   const segs = [];
-  const addSegs = (prefix, wps) => {
+  const addSegs = (wps) => {
     for (let i = 0; i + 1 < wps.length; i += 1) {
-      segs.push([ prefix, wps[i], wps[i + 1] ]);
+      segs.push([ wps[i], wps[i + 1] ]);
     }
   };
-  for (const f of flows) addSegs('seq:' + f.id, f.waypoints);
-  for (const f of msgFlows) addSegs('msg:' + f.id, f.waypoints);
-  for (const a of assoc) addSegs('assoc:' + a.id, a.waypoints);
+  for (const f of flows) addSegs(f.waypoints);
+  for (const f of msgFlows) addSegs(f.waypoints);
+  for (const a of assoc) addSegs(a.waypoints);
 
   const arts = [];
   for (const pls of places.values()) {
@@ -48,9 +48,25 @@ export function geometry(state, diagram, grid, items) {
   }
   const xs = offsets(state.widths);
   const ys = offsets(state.heights);
+  const boxIds = [];
+  const boxF = new Float64Array(boxes.size * 4);
+  let bk = 0;
+  for (const [ id, b ] of boxes) {
+    boxIds.push(id);
+    boxF[bk] = b[0]; boxF[bk + 1] = b[1];
+    boxF[bk + 2] = b[0] + b[2]; boxF[bk + 3] = b[1] + b[3];
+    bk += 4;
+  }
+  const artF = new Float64Array(arts.length * 4);
+  for (let i = 0; i < arts.length; i += 1) {
+    const a = arts[i];
+    artF[i * 4] = a[0]; artF[i * 4 + 1] = a[1];
+    artF[i * 4 + 2] = a[0] + a[2]; artF[i * 4 + 3] = a[1] + a[3];
+  }
   return {
     boxes, flows, msg_flows: msgFlows, assoc, places, segs, arts, xs, ys,
     W: xs[xs.length - 1], H: ys[ys.length - 1],
+    segBox: segBoxes(segs), boxIds, boxF, artF,
   };
 }
 
@@ -59,20 +75,33 @@ export function geometry(state, diagram, grid, items) {
  * Порядок: элементы (события и шлюзы) → линии тока → потоки сообщений →
  * ассоциации.
  */
-export function collectLabels(diagram, items, geo) {
-  const out = [];
-  for (const it of placementOrder(items)) {
-    const tag = it.tag;
-    if (!tag.includes('Event') && !tag.includes('Gateway')) continue;
-    const name = String(diagram.nodes.get(it.id).name || '').trim();
-    if (!name) continue;
-    const plate = plateSize(name);
-    out.push({
-      kind: 'element', id: it.id, text: name,
-      w: plate.w, h: plate.h, lines: plate.lines,
-      attached: !!it.attached,
-    });
+const __elementLabelsCache = new WeakMap();
+
+function elementLabels(diagram, items) {
+  let elem = __elementLabelsCache.get(items);
+  if (elem === undefined) {
+    elem = [];
+    for (const it of placementOrder(items)) {
+      const tag = it.tag;
+      if (!tag.includes('Event') && !tag.includes('Gateway')) continue;
+      const name = String(diagram.nodes.get(it.id).name || '').trim();
+      if (!name) continue;
+      const plate = plateSize(name);
+      elem.push({
+        kind: 'element', id: it.id, text: name,
+        w: plate.w, h: plate.h, lines: plate.lines,
+        attached: !!it.attached,
+      });
+    }
+    __elementLabelsCache.set(items, elem);
   }
+  return elem;
+}
+
+export function collectLabels(diagram, items, geo) {
+  // подписи элементов структуры (события, шлюзы) от геометрии не зависят —
+  // список и плашки считаются один раз на structure
+  const out = elementLabels(diagram, items).slice();
   for (const f of geo.flows) {
     const name = String(f.name || '').trim();
     if (!name) continue;
@@ -243,20 +272,49 @@ function inGrid(geo, rect) {
  */
 export function valid(rect, geo, placed, bounded = true) {
   if (bounded && !inGrid(geo, rect)) return [ false, 'outside' ];
-  for (const [ name, p, q ] of geo.segs) {
-    if (segHitsRect(p, q, rect)) return [ false, 'line:' + name ];
+  const segs = geo.segs;
+  const sb = geo.segBox || (geo.segBox = segBoxes(segs));
+  const rx0 = rect[0], ry0 = rect[1];
+  const rx1 = rx0 + rect[2], ry1 = ry0 + rect[3];
+  for (let i = 0; i < segs.length; i += 1) {
+    const k = i * 4;
+    if (sb[k] >= rx1 - EPS || sb[k + 2] <= rx0 + EPS ||
+        sb[k + 1] >= ry1 - EPS || sb[k + 3] <= ry0 + EPS) continue;
+    const s = segs[i];
+    if (segHitsRect(s[0], s[1], rect)) return [ false, 'line' ];
   }
-  for (const [ bid, b ] of geo.boxes) {
-    if (rectsOverlap(rect, b)) return [ false, 'box:' + bid ];
+  if (geo.boxF !== undefined) {
+    const bf = geo.boxF, ids = geo.boxIds;
+    for (let i = 0, k = 0; i < ids.length; i += 1, k += 4) {
+      if (rx0 + EPS < bf[k + 2] && bf[k] + EPS < rx1 &&
+          ry0 + EPS < bf[k + 3] && bf[k + 1] + EPS < ry1) {
+        return [ false, 'box:' + ids[i] ];
+      }
+    }
+  } else {
+    for (const [ bid, b ] of geo.boxes) {
+      if (rectsOverlap(rect, b)) return [ false, 'box:' + bid ];
+    }
   }
-  for (const a of geo.arts) {
-    if (rectsOverlap(rect, a)) return [ false, 'art' ];
+  if (geo.artF !== undefined) {
+    const af = geo.artF;
+    for (let k = 0; k < af.length; k += 4) {
+      if (rx0 + EPS < af[k + 2] && af[k] + EPS < rx1 &&
+          ry0 + EPS < af[k + 3] && af[k + 1] + EPS < ry1) {
+        return [ false, 'art' ];
+      }
+    }
+  } else {
+    for (const a of geo.arts) {
+      if (rectsOverlap(rect, a)) return [ false, 'art' ];
+    }
   }
   for (const [ pid, pr ] of placed) {
     if (rectsOverlap(rect, pr)) return [ false, 'label:' + pid ];
   }
   return [ true, 'ok' ];
 }
+
 
 /**
  * Ячейки, которые надо вырастить, чтобы ушёл наезд плашки: удвоенный наезд

@@ -101,10 +101,17 @@ export function buildNetwork(diagram, spId, layoutStructure, subprocessSize) {
 }
 
 /** Порядок постановки: по шагам, внутри шага — по номерам веток. */
+const __orderCache = new WeakMap();
+
 export function placementOrder(items) {
-  return items.slice().sort((a, b) =>
-    (a.step - b.step) || (a.branch - b.branch) ||
-    (a.role - b.role) || (a.xml_idx - b.xml_idx));
+  let out = __orderCache.get(items);
+  if (out === undefined) {
+    out = items.slice().sort((a, b) =>
+      (a.step - b.step) || (a.branch - b.branch) ||
+      (a.role - b.role) || (a.xml_idx - b.xml_idx));
+    __orderCache.set(items, out);
+  }
+  return out;
 }
 
 /** Накопленные координаты границ ячеек: `sizes.length + 1` значений. */
@@ -147,12 +154,50 @@ export function elementBox(it, grid, widths, heights) {
 }
 
 /**
- * Габарит пограничного события: центр — на нижней стороне хозяина, в
- * `BOUNDARY_INSET` от его правого угла. Своей ячейки у события нет.
+ * Место граничного события в ряду граничных событий своего хозяина:
+ * `Map(id события → [номер, всего])`. Номер — порядок объявления (порядок
+ * items = порядок XML); у хозяина с одним граничным событием — `[0, 1]`.
+ * Несколько граничных событий одного хозяина разводятся по его нижней
+ * стороне равномерно (`attachBox`).
  */
-export function attachBox(hostBox, w, h) {
+const __slotCache = new WeakMap();
+
+export function boundarySlots(items) {
+  let out = __slotCache.get(items);
+  if (out !== undefined) return out;
+  const total = new Map();
+  for (const it of items) {
+    if (it.attached) total.set(it.attached, (total.get(it.attached) || 0) + 1);
+  }
+  const seen = new Map();
+  out = new Map();
+  for (const it of items) {
+    if (it.attached) {
+      const slot = seen.get(it.attached) || 0;
+      seen.set(it.attached, slot + 1);
+      out.set(it.id, [ slot, total.get(it.attached) ]);
+    }
+  }
+  __slotCache.set(items, out);
+  return out;
+}
+
+/**
+ * Габарит пограничного события: центр — на нижней стороне хозяина.
+ * Один граничный — в `BOUNDARY_INSET` от его правого угла; несколько
+ * граничных событий одного хозяина — равномерно по нижней стороне: первое
+ * (порядок XML) у правого угла, последнее — у левого (тот же
+ * `BOUNDARY_INSET`), остальные на равных интервалах. Своей ячейки нет.
+ */
+export function attachBox(hostBox, w, h, slot = 0, count = 1) {
   const [ hx, hy, hw, hh ] = hostBox;
-  const cx = hx + hw - BOUNDARY_INSET;
+  let cx;
+  if (count > 1) {
+    const span = hw - 2.0 * BOUNDARY_INSET;
+    cx = hx + hw - BOUNDARY_INSET - slot * span / (count - 1);
+  } else {
+    cx = hx + hw - BOUNDARY_INSET;
+  }
   const cy = hy + hh;
   return [ cx - w / 2.0, cy - h / 2.0, w, h ];
 }
@@ -163,9 +208,12 @@ export function itemBoxes(items, grid, widths, heights) {
   for (const it of items) {
     if (!it.attached) boxes.set(it.id, elementBox(it, grid, widths, heights));
   }
+  let slots = null;
   for (const it of items) {
     if (it.attached) {
-      boxes.set(it.id, attachBox(boxes.get(it.attached), it.w, it.h));
+      if (slots === null) slots = boundarySlots(items);
+      const [ slot, count ] = slots.get(it.id);
+      boxes.set(it.id, attachBox(boxes.get(it.attached), it.w, it.h, slot, count));
     }
   }
   return boxes;

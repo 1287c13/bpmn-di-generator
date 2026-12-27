@@ -10,11 +10,12 @@ import {
   ARTIFACT_RING, EPS, EPS_SEG, MAX_PASSES, MAX_ROUNDS, LINE_BAND, SPACE,
 } from './constants.js';
 import {
-  flowsClashes, rectDist, rectSegDist, rectsOverlap, segHitsRect, segOrient,
+  flowsClashes, flowsClashesReuse, rectDist, rectSegDist, rectsOverlap, segBoxes,
+  segHitsRect, segOrient,
 } from './geometry.js';
 import { handle, zWaypoints } from './step04Flows.js';
 import {
-  associationLines, nestedBoxes, routeMessageFlows,
+  associationLines, nestedBoxes, nestedLabels, routeMessageFlows,
 } from './step06MessageFlows.js';
 import { candidates, collectLabels, valid } from './step07Labels.js';
 
@@ -25,8 +26,7 @@ export function flowTypeGeo(fd, boxes) {
   const bs = boxes.get(fd.src), bt = boxes.get(fd.tgt);
   const cyS = bs[1] + bs[3] / 2.0;
   const cyT = bt[1] + bt[3] / 2.0;
-  if ((t === 'bl' || t === 'tl' || t === 'rb' || t === 'rt' || t === 'br' ||
-       t.endsWith('z')) && Math.abs(cyS - cyT) < EPS) {
+  if (fd.turn && Math.abs(cyS - cyT) < EPS) {
     return (bs[0] + bs[2] / 2.0) < (bt[0] + bt[2] / 2.0) ? 'rl' : 'tt';
   }
   return t;
@@ -79,7 +79,8 @@ export function waypointsGeo(fd, t, boxes, arts = []) {
     wps = [ first, last ];
   }
   const out = [ wps[0] ];
-  for (const p of wps.slice(1)) {
+  for (let k = 1; k < wps.length; k += 1) {
+    const p = wps[k];
     const prev = out[out.length - 1];
     if (Math.abs(p[0] - prev[0]) < EPS_SEG && Math.abs(p[1] - prev[1]) < EPS_SEG) {
       continue;
@@ -107,6 +108,33 @@ export function deriveGeo(fds, boxes, arts = []) {
 }
 
 /**
+ * `deriveGeo` с переиспользованием: ломаная потока, не `bb`/`z`, зависит
+ * только от боксов своих концов — концы не сдвинулись, ломаная та же.
+ */
+function deriveGeoReuse(fds, baseFlows, baseBoxes, boxes, arts = []) {
+  const out = new Array(fds.length);
+  for (let i = 0; i < fds.length; i += 1) {
+    const fd = fds[i];
+    const bf = baseFlows[i];
+    const bt = bf.type;
+    if (bt !== 'bb' && !bt.endsWith('z')) {
+      const s0 = baseBoxes.get(fd.src), s1 = boxes.get(fd.src);
+      const e0 = baseBoxes.get(fd.tgt), e1 = boxes.get(fd.tgt);
+      if (s0 === s1 && e0 === e1) {
+        out[i] = bf;
+        continue;
+      }
+    }
+    const t = flowTypeGeo(fd, boxes);
+    out[i] = {
+      id: fd.id, kind: 'sequence', waypoints: waypointsGeo(fd, t, boxes, arts),
+      name: fd.name || '', type: t,
+    };
+  }
+  return out;
+}
+
+/**
  * Смещения габаритов артефактов относительно своего элемента:
  * `[[host, [dx, dy, w, h]], …]` — габарит едет вместе с элементом.
  */
@@ -115,7 +143,11 @@ export function artifactOffsets(places, boxes) {
   for (const [ host, pls ] of places) {
     const b = boxes.get(host);
     for (const pl of pls) {
-      out.push([ host, [ pl.x - b[0], pl.y - b[1], pl.art.w, pl.art.h ] ]);
+      // [x, y, w, h, x0, y0]: место при базовых боксах и сам базовый угол.
+      // artRects считает сдвиг той же арифметикой, что moveArtifacts
+      // (`pl.x + (b[0] − b0[0])`), — числа совпадают бит в бит, и ломаные,
+      // посчитанные по artRects и по placeRects, взаимозаменяемы.
+      out.push([ host, [ pl.x, pl.y, pl.art.w, pl.art.h, b[0], b[1] ] ]);
     }
   }
   return out;
@@ -126,7 +158,8 @@ export function artRects(arts, boxes) {
   const out = [];
   for (const [ host, rel ] of arts) {
     const b = boxes.get(host);
-    out.push([ host, [ b[0] + rel[0], b[1] + rel[1], rel[2], rel[3] ] ]);
+    out.push([ host, [ rel[0] + (b[0] - rel[4]), rel[1] + (b[1] - rel[5]),
+                      rel[2], rel[3] ] ]);
   }
   return out;
 }
@@ -153,32 +186,49 @@ export function placeRects(places) {
  */
 export function validGeo(fds, boxes, flows, arts = [], space = SPACE, attached = new Map()) {
   const att = attached;
-  const own = new Map(fds.map(fd => [ fd.id, [ fd.src, fd.tgt ] ]));
+  const own = ownOf(fds);
   for (const fl of flows) {
     const wps = fl.waypoints;
     if (wps.length < 2) return 'degenerate ' + fl.id;
     for (let i = 0; i + 1 < wps.length; i += 1) {
       const p = wps[i], q = wps[i + 1];
       const o = segOrient(p, q);
-      if (o === null || o === 'd' ||
-          Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < EPS_SEG) {
+      const len = Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]);
+      if (o === null || o === 'd' || len < EPS_SEG) {
         return 'segment ' + fl.id;
       }
-      if (wps.length > 2 &&
-          Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) < space - EPS) {
+      if (wps.length > 2 && len < space - EPS) {
         return 'knee ' + fl.id;
       }
     }
   }
-  const ids = [ ...boxes.keys() ];
-  for (let i = 0; i < ids.length; i += 1) {
-    for (let j = i + 1; j < ids.length; j += 1) {
-      if (rectsOverlap(boxes.get(ids[i]), boxes.get(ids[j]))) {
-        if (att.get(ids[i]) === ids[j] || att.get(ids[j]) === ids[i]) continue;
-        return 'boxes ' + ids[i] + ' ' + ids[j];
+  const bIds = [], bR = [], bX0 = [], bY0 = [], bX1 = [], bY1 = [];
+  for (const [ id, b ] of boxes) {
+    bIds.push(id); bR.push(b);
+    bX0.push(b[0]); bY0.push(b[1]);
+    bX1.push(b[0] + b[2]); bY1.push(b[1] + b[3]);
+  }
+  const nb = bIds.length;
+  for (let i = 0; i < nb; i += 1) {
+    for (let j = i + 1; j < nb; j += 1) {
+      if (bX0[i] + EPS < bX1[j] && bX0[j] + EPS < bX1[i] &&
+          bY0[i] + EPS < bY1[j] && bY0[j] + EPS < bY1[i]) {
+        if (att.get(bIds[i]) === bIds[j] || att.get(bIds[j]) === bIds[i]) continue;
+        return 'boxes ' + bIds[i] + ' ' + bIds[j];
       }
     }
   }
+  const aHost = [], aR = [], aX0 = [], aY0 = [], aX1 = [], aY1 = [];
+  for (let k = 0; k < arts.length; k += 1) {
+    const host = arts[k][0], r = arts[k][1];
+    aHost.push(host); aR.push(r);
+    aX0.push(r[0]); aY0.push(r[1]);
+    aX1.push(r[0] + r[2]); aY1.push(r[1] + r[3]);
+  }
+  const na = aHost.length;
+  const isAtt = new Uint8Array(nb);
+  for (let i = 0; i < nb; i += 1) if (att.has(bIds[i])) isAtt[i] = 1;
+
   for (const fl of flows) {
     const pair = own.get(fl.id) || [ null, null ];
     const src = pair[0], tgt = pair[1];
@@ -187,31 +237,197 @@ export function validGeo(fds, boxes, flows, arts = [], space = SPACE, attached =
     const wps = fl.waypoints;
     for (let i = 0; i + 1 < wps.length; i += 1) {
       const p = wps[i], q = wps[i + 1];
-      for (const [ bid, box ] of boxes) {
-        if (segHitsRect(p, q, box)) return 'segment ' + fl.id + ' x ' + bid;
-        if (bid !== src && bid !== tgt && bid !== hostS && bid !== hostT &&
-            !att.has(bid) && rectSegDist(box, p, q) < space - EPS) {
+      const sxlo = p[0] < q[0] ? p[0] : q[0];
+      const sxhi = p[0] < q[0] ? q[0] : p[0];
+      const sylo = p[1] < q[1] ? p[1] : q[1];
+      const syhi = p[1] < q[1] ? q[1] : p[1];
+      for (let b = 0; b < nb; b += 1) {
+        if (sxlo < bX1[b] - EPS && sxhi > bX0[b] + EPS &&
+            sylo < bY1[b] - EPS && syhi > bY0[b] + EPS &&
+            segHitsRect(p, q, bR[b])) {
+          return 'segment ' + fl.id + ' x ' + bIds[b];
+        }
+        const bid = bIds[b];
+        if (bid === src || bid === tgt || bid === hostS || bid === hostT ||
+            isAtt[b] === 1) continue;
+        const dx = Math.max(bX0[b] - sxhi, sxlo - bX1[b], 0.0);
+        const dy = Math.max(bY0[b] - syhi, sylo - bY1[b], 0.0);
+        if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
           return 'clearance ' + fl.id + ' x ' + bid;
         }
       }
-      for (const [ host, rect ] of arts) {
-        if (segHitsRect(p, q, rect) || rectSegDist(rect, p, q) < space - EPS) {
-          return 'artifact ' + fl.id + ' x ' + host;
+      for (let a = 0; a < na; a += 1) {
+        if (segHitsRect(p, q, aR[a])) {
+          return 'artifact ' + fl.id + ' x ' + aHost[a];
+        }
+        const dx = Math.max(aX0[a] - sxhi, sxlo - aX1[a], 0.0);
+        const dy = Math.max(aY0[a] - syhi, sylo - aY1[a], 0.0);
+        if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
+          return 'artifact ' + fl.id + ' x ' + aHost[a];
         }
       }
     }
   }
-  for (const [ bid, box ] of boxes) {
-    if (att.has(bid)) continue;                   // пограничное — на хозяине
-    for (const [ host, rect ] of arts) {
-      if (host === bid) continue;
-      if (rectsOverlap(box, rect) || rectDist(box, rect) < space - EPS) {
-        return 'artifact-box ' + host + ' x ' + bid;
+  for (let b = 0; b < nb; b += 1) {
+    if (isAtt[b] === 1) continue;
+    for (let a = 0; a < na; a += 1) {
+      if (aHost[a] === bIds[b]) continue;
+      if (bX0[b] + EPS < aX1[a] && aX0[a] + EPS < bX1[b] &&
+          bY0[b] + EPS < aY1[a] && aY0[a] + EPS < bY1[b]) {
+        return 'artifact-box ' + aHost[a] + ' x ' + bIds[b];
+      }
+      const dx = Math.max(aX0[a] - bX1[b], bX0[b] - aX1[a], 0.0);
+      const dy = Math.max(aY0[a] - bY1[b], bY0[b] - aY1[a], 0.0);
+      if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
+        return 'artifact-box ' + aHost[a] + ' x ' + bIds[b];
       }
     }
   }
   return null;
 }
+
+const __ownCache = new WeakMap();
+function ownOf(fds) {
+  let m = __ownCache.get(fds);
+  if (m === undefined) {
+    m = new Map(fds.map(fd => [ fd.id, [ fd.src, fd.tgt ] ]));
+    __ownCache.set(fds, m);
+  }
+  return m;
+}
+
+
+/**
+ * `validGeo` для пробы, отличающейся от **валидной** базовой геометрии
+ * (`baseWhy === null`) только сдвигом полосы: всё, чего сдвиг не коснулся,
+ * проверено в базе. Перепроверяется только то, что могло измениться —
+ * изменившиеся ломаные (по всем боксам), сдвинутые боксы и сдвинутые
+ * артефакты. Результат (`null` или причина) тот же, что у `validGeo`.
+ *
+ * `arts`/`baseArts` — габариты артефактов пробы и базы (как их отдаёт
+ * `artRects`), `baseFlows` — базовые ломаные (`flows[i] === baseFlows[i]` —
+ * ломаная не изменилась, те же точки).
+ */
+function validGeoDelta(fds, boxes, flows, baseFlows, baseBoxes, arts, baseArts,
+                       space, attached) {
+  const att = attached;
+  const own = ownOf(fds);
+  const nf = flows.length;
+  // 1) проверки уровня ломаной — только у изменившихся потоков
+  for (let f = 0; f < nf; f += 1) {
+    if (flows[f] === baseFlows[f]) continue;
+    const fl = flows[f];
+    const wps = fl.waypoints;
+    if (wps.length < 2) return 'degenerate ' + fl.id;
+    for (let i = 0; i + 1 < wps.length; i += 1) {
+      const p = wps[i], q = wps[i + 1];
+      const o = segOrient(p, q);
+      const len = Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]);
+      if (o === null || o === 'd' || len < EPS_SEG) return 'segment ' + fl.id;
+      if (wps.length > 2 && len < space - EPS) return 'knee ' + fl.id;
+    }
+  }
+  // 2) плоские боксы пробы и признаки «бокс сдвинулся»
+  const bIds = [], bR = [], bX0 = [], bY0 = [], bX1 = [], bY1 = [];
+  const moved = [];
+  for (const [ id, b ] of boxes) {
+    bIds.push(id); bR.push(b);
+    bX0.push(b[0]); bY0.push(b[1]);
+    bX1.push(b[0] + b[2]); bY1.push(b[1] + b[3]);
+    const bb = baseBoxes.get(id);
+    moved.push(bb === b || (bb !== undefined && bb[0] === b[0] && bb[1] === b[1] &&
+      bb[2] === b[2] && bb[3] === b[3]) ? 0 : 1);
+  }
+  const nb = bIds.length;
+  // 3) пары боксов — только с участием сдвинутых
+  for (let i = 0; i < nb; i += 1) {
+    for (let j = i + 1; j < nb; j += 1) {
+      if (moved[i] === 0 && moved[j] === 0) continue;
+      if (bX0[i] + EPS < bX1[j] && bX0[j] + EPS < bX1[i] &&
+          bY0[i] + EPS < bY1[j] && bY0[j] + EPS < bY1[i]) {
+        if (att.get(bIds[i]) === bIds[j] || att.get(bIds[j]) === bIds[i]) continue;
+        return 'boxes ' + bIds[i] + ' ' + bIds[j];
+      }
+    }
+  }
+  // 4) плоские артефакты пробы и признаки «артефакт сдвинулся»
+  const aHost = [], aR = [], aX0 = [], aY0 = [], aX1 = [], aY1 = [];
+  const aMoved = [];
+  for (let k = 0; k < arts.length; k += 1) {
+    const host = arts[k][0], r = arts[k][1];
+    aHost.push(host); aR.push(r);
+    aX0.push(r[0]); aY0.push(r[1]);
+    aX1.push(r[0] + r[2]); aY1.push(r[1] + r[3]);
+    const br = baseArts[k] === undefined ? null : baseArts[k][1];
+    aMoved.push(br !== null && br[0] === r[0] && br[1] === r[1] && br[2] === r[2] &&
+      br[3] === r[3] ? 0 : 1);
+  }
+  const na = aHost.length;
+  const isAtt = new Uint8Array(nb);
+  for (let i = 0; i < nb; i += 1) if (att.has(bIds[i])) isAtt[i] = 1;
+  // 5) звенья ломаных: изменившийся поток — по всем боксам и артефактам,
+  //    неизменный — только по сдвинутым
+  for (let f = 0; f < nf; f += 1) {
+    const fl = flows[f];
+    const ch = fl !== baseFlows[f];
+    const pair = own.get(fl.id) || [ null, null ];
+    const src = pair[0], tgt = pair[1];
+    const hostS = src ? att.get(src) : null;
+    const hostT = tgt ? att.get(tgt) : null;
+    const wps = fl.waypoints;
+    for (let i = 0; i + 1 < wps.length; i += 1) {
+      const p = wps[i], q = wps[i + 1];
+      const sxlo = p[0] < q[0] ? p[0] : q[0];
+      const sxhi = p[0] < q[0] ? q[0] : p[0];
+      const sylo = p[1] < q[1] ? p[1] : q[1];
+      const syhi = p[1] < q[1] ? q[1] : p[1];
+      for (let b = 0; b < nb; b += 1) {
+        if (!ch && moved[b] === 0) continue;
+        if (sxlo < bX1[b] - EPS && sxhi > bX0[b] + EPS &&
+            sylo < bY1[b] - EPS && syhi > bY0[b] + EPS &&
+            segHitsRect(p, q, bR[b])) {
+          return 'segment ' + fl.id + ' x ' + bIds[b];
+        }
+        const bid = bIds[b];
+        if (bid === src || bid === tgt || bid === hostS || bid === hostT ||
+            isAtt[b] === 1) continue;
+        const dx = Math.max(bX0[b] - sxhi, sxlo - bX1[b], 0.0);
+        const dy = Math.max(bY0[b] - syhi, sylo - bY1[b], 0.0);
+        if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
+          return 'clearance ' + fl.id + ' x ' + bid;
+        }
+      }
+      for (let a = 0; a < na; a += 1) {
+        if (!ch && aMoved[a] === 0) continue;
+        if (segHitsRect(p, q, aR[a])) return 'artifact ' + fl.id + ' x ' + aHost[a];
+        const dx = Math.max(aX0[a] - sxhi, sxlo - aX1[a], 0.0);
+        const dy = Math.max(aY0[a] - syhi, sylo - aY1[a], 0.0);
+        if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
+          return 'artifact ' + fl.id + ' x ' + aHost[a];
+        }
+      }
+    }
+  }
+  // 6) бокс ↔ артефакт — только пары, где сдвинут хотя бы один
+  for (let b = 0; b < nb; b += 1) {
+    if (isAtt[b] === 1) continue;
+    for (let a = 0; a < na; a += 1) {
+      if (moved[b] === 0 && aMoved[a] === 0) continue;
+      if (aHost[a] === bIds[b]) continue;
+      if (bX0[b] + EPS < aX1[a] && aX0[a] + EPS < bX1[b] &&
+          bY0[b] + EPS < aY1[a] && aY0[a] + EPS < bY1[b]) {
+        return 'artifact-box ' + aHost[a] + ' x ' + bIds[b];
+      }
+      const dx = Math.max(aX0[a] - bX1[b], bX0[b] - aX1[a], 0.0);
+      const dy = Math.max(aY0[a] - bY1[b], bY0[b] - aY1[a], 0.0);
+      if (Math.sqrt(dx * dx + dy * dy) < space - EPS) {
+        return 'artifact-box ' + aHost[a] + ' x ' + bIds[b];
+      }
+    }
+  }
+  return null;
+}
+
 
 /**
  * Захват полос по сеточным идентификаторам: столбец и строка слота элемента
@@ -259,9 +475,13 @@ export function shiftLimit(boxes, ids, axis, space = SPACE) {
 
 /** Новые боксы: полоса сдвинута на `delta` по оси (< 0 — влево/вверх). */
 export function shiftBoxes(boxes, ids, axis, delta) {
-  const out = new Map();
-  for (const [ k, v ] of boxes) out.set(k, [ v[0], v[1], v[2], v[3] ]);
-  for (const i of ids) out.get(i)[axis] += delta;
+  const out = new Map(boxes);
+  for (const i of ids) {
+    const v = boxes.get(i);
+    const nv = [ v[0], v[1], v[2], v[3] ];
+    nv[axis] += delta;
+    out.set(i, nv);
+  }
   return out;
 }
 
@@ -270,24 +490,34 @@ export function shiftBoxes(boxes, ids, axis, delta) {
  * корректна (`validGeo`), подписи размещаются (`labelsOk`) и число
  * столкновений стрелок не растёт (линии — коллайдеры: пересечение/наложение
  * отрезков чужих стрелок; стволы не в счёт). Сначала проверяется сам предел;
- * если он ломает геометрию — деление пополам.
+ * если он ломает геометрию — деление пополам: 40 итераций — точность
+ * `lim / 2^40` (≈ 1e-9 ед.) при допуске сверки 1e-6; это предохранитель
+ * точности поиска границы, число проходов/раундов алгоритма не меняется.
  * Возвращает `[delta, причина отказа | null]`.
  */
 export function maxValid(fds, boxes, ids, axis, lim, arts = [], space = SPACE, labelsOk = null, attached = new Map()) {
-  const base = flowsClashes(deriveGeo(fds, boxes, artRects(arts, boxes)));
+  const baseAr = artRects(arts, boxes);
+  const baseFlows = deriveGeo(fds, boxes, baseAr);
+  const base = flowsClashes(baseFlows);
+  // базовая геометрия валидна — проба проверяется инкрементально (только
+  // то, что задел сдвиг); иначе — полный validGeo, как раньше
+  const baseWhy = validGeo(fds, boxes, baseFlows, baseAr, space, attached);
   const ok = (nb) => {
-    const flows = deriveGeo(fds, nb, artRects(arts, nb));
-    const why = validGeo(fds, nb, flows, artRects(arts, nb), space, attached);
+    const ar = artRects(arts, nb);
+    const flows = deriveGeoReuse(fds, baseFlows, boxes, nb, ar);
+    const why = baseWhy === null
+      ? validGeoDelta(fds, nb, flows, baseFlows, boxes, ar, baseAr, space, attached)
+      : validGeo(fds, nb, flows, ar, space, attached);
     if (why !== null) return why;
-    if (flowsClashes(flows) > base) return 'clash';
-    if (labelsOk !== null && !labelsOk(nb)) return 'labels';
+    if (flowsClashesReuse(flows, baseFlows, base) > base) return 'clash';
+    if (labelsOk !== null && !labelsOk(nb, flows)) return 'labels';
     return null;
   };
 
   let nb = shiftBoxes(boxes, ids, axis, -lim);
   if (ok(nb) === null) return [ lim, null ];
   let lo = 0.0, hi = lim;
-  for (let i = 0; i < 60; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     const mid = (lo + hi) / 2.0;
     nb = shiftBoxes(boxes, ids, axis, -mid);
     if (ok(nb) === null) lo = mid;
@@ -303,6 +533,17 @@ export function maxValid(fds, boxes, ids, axis, lim, arts = [], space = SPACE, l
  * артефактов и подписи элементов (`labels` — записи `placeLabelsGeo`). Та же
  * полоса роли, что у `poolShapes`: граница соседних дорожек — середина зазора.
  */
+const __roleOfCache = new WeakMap();
+
+function roleOfItems(items) {
+  let m = __roleOfCache.get(items);
+  if (m === undefined) {
+    m = new Map(items.map(it => [ it.id, it.role ]));
+    __roleOfCache.set(items, m);
+  }
+  return m;
+}
+
 export function laneBands(items, boxes, places, labels) {
   const bands = new Map();
   for (const it of items) {
@@ -312,12 +553,16 @@ export function laneBands(items, boxes, places, labels) {
     const band = bands.get(it.role);
     band[0] = Math.min(band[0], b[1]);
     band[1] = Math.max(band[1], b[1] + b[3]);
-    for (const pl of places.get(it.id) || []) {
-      band[0] = Math.min(band[0], pl.y);
-      band[1] = Math.max(band[1], pl.y + pl.art.h);
+    const pls = places.get(it.id);
+    if (pls !== undefined) {
+      for (let k = 0; k < pls.length; k += 1) {
+        const pl = pls[k];
+        band[0] = Math.min(band[0], pl.y);
+        band[1] = Math.max(band[1], pl.y + pl.art.h);
+      }
     }
   }
-  const roleOf = new Map(items.map(it => [ it.id, it.role ]));
+  const roleOf = roleOfItems(items);
   for (const lab of labels) {                     // подписи элементов — в дорожку
     if (lab.kind !== 'element' || !roleOf.has(lab.id)) continue;
     const band = bands.get(roleOf.get(lab.id));
@@ -535,21 +780,47 @@ export function moveArtifacts(places, boxes0, boxes) {
  */
 export function labelGeo(boxes, flows, msgFlows, assoc, places) {
   const segs = [];
-  const add = (prefix, wps) => {
-    for (let i = 0; i + 1 < wps.length; i += 1) segs.push([ prefix, wps[i], wps[i + 1] ]);
+  const add = (wps) => {
+    for (let i = 0; i + 1 < wps.length; i += 1) segs.push([ wps[i], wps[i + 1] ]);
   };
-  for (const f of flows) add('seq:' + f.id, f.waypoints);
-  for (const f of msgFlows) add('msg:' + f.id, f.waypoints);
-  for (const a of assoc) add('assoc:' + a.id, a.waypoints);
+  for (const f of flows) add(f.waypoints);
+  for (const f of msgFlows) add(f.waypoints);
+  for (const a of assoc) add(a.waypoints);
   const arts = [];
   for (const pls of places.values()) {
     for (const pl of pls) arts.push([ pl.x, pl.y, pl.art.w, pl.art.h ]);
   }
-  const rights = [ ...boxes.values() ].map(b => b[0] + b[2]).concat(arts.map(a => a[0] + a[2]));
-  const bottoms = [ ...boxes.values() ].map(b => b[1] + b[3]).concat(arts.map(a => a[1] + a[3]));
-  const W = rights.length ? Math.max(...rights) : 0.0;
-  const H = bottoms.length ? Math.max(...bottoms) : 0.0;
-  return { boxes, flows, msg_flows: msgFlows, assoc, places, segs, arts, W, H };
+  let W = -Infinity, H = -Infinity;
+  for (const b of boxes.values()) {
+    if (b[0] + b[2] > W) W = b[0] + b[2];
+    if (b[1] + b[3] > H) H = b[1] + b[3];
+  }
+  for (let i = 0; i < arts.length; i += 1) {
+    const a = arts[i];
+    if (a[0] + a[2] > W) W = a[0] + a[2];
+    if (a[1] + a[3] > H) H = a[1] + a[3];
+  }
+  if (W === -Infinity) W = 0.0;
+  if (H === -Infinity) H = 0.0;
+  const boxIds = [];
+  const boxF = new Float64Array(boxes.size * 4);
+  let bk = 0;
+  for (const [ id, b ] of boxes) {
+    boxIds.push(id);
+    boxF[bk] = b[0]; boxF[bk + 1] = b[1];
+    boxF[bk + 2] = b[0] + b[2]; boxF[bk + 3] = b[1] + b[3];
+    bk += 4;
+  }
+  const artF = new Float64Array(arts.length * 4);
+  for (let i = 0; i < arts.length; i += 1) {
+    const a = arts[i];
+    artF[i * 4] = a[0]; artF[i * 4 + 1] = a[1];
+    artF[i * 4 + 2] = a[0] + a[2]; artF[i * 4 + 3] = a[1] + a[3];
+  }
+  return {
+    boxes, flows, msg_flows: msgFlows, assoc, places, segs, arts, W, H,
+    segBox: segBoxes(segs), boxIds, boxF, artF,
+  };
 }
 
 /** Подпись не находит места на чистой геометрии (шаг 8). */
@@ -656,10 +927,14 @@ export function growLabelBand(lab, geo, boxes, cols, rows, granted) {
  * места). `kinds` — какие виды подписей ставить (`null` — все); `lines` —
  * считать ли трассы потоков сообщений и ассоциаций (они — препятствия).
  */
-export function placeLabelsAt(diagram, items, fds, boxes, places0, boxes0, kinds = null, lines = true) {
+export function placeLabelsAt(diagram, items, fds, boxes, places0, boxes0, kinds = null, lines = true, flowsIn = null) {
   try {
     const places = moveArtifacts(places0, boxes0, boxes);
-    const flows = deriveGeo(fds, boxes, placeRects(places));
+    // ломаные уже посчитаны вызывающим (проба maxValid): artRects и placeRects
+    // сведены к одной арифметике — числа те же бит в бит
+    const flows = flowsIn !== null && flowsIn !== undefined
+      ? flowsIn
+      : deriveGeo(fds, boxes, placeRects(places));
     let msg = [], assoc = [];
     if (lines) {
       msg = routeMessageFlows(diagram, boxes);
@@ -691,7 +966,7 @@ export function labelsPlaceable(diagram, items, fds, boxes, places0, boxes0, opt
   const lines = options.lines !== false;
   const laneGap = options.laneGap === undefined ? null : options.laneGap;
   const res = placeLabelsAt(diagram, items, fds, boxes, places0, boxes0,
-    kinds, lines);
+    kinds, lines, options.flows || null);
   if (res === null) return false;
   const [ labels, places ] = res;
   if (laneGap !== null && !laneGapOk(items, boxes, places, labels, laneGap)) {
@@ -716,6 +991,7 @@ export function geometryGeo(diagram, items, fds, boxes0, places0, baseBoxes, col
     const assoc = associationLines(diagram, boxes, places, {
       avoid: msg.map(f => f.waypoints),
       nested: nestedBoxes(items, boxes),
+      labels: nestedLabels(items, boxes),
     });
     const geo = labelGeo(boxes, flows, msg, assoc, places);
     let labels;

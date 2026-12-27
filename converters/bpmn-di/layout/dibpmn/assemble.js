@@ -9,7 +9,7 @@ import { poolParticipant } from './diagram.js';
 import { contentBbox } from './frame.js';
 import { candidates, valid } from './step07Labels.js';
 import { laneBands } from './step08Bands.js';
-import { messageRoute } from './step06MessageFlows.js';
+import { messageRoute, nestedLabels } from './step06MessageFlows.js';
 import { plateSize, wrapWords } from './textMetrics.js';
 
 /** Прямоугольник в словарь `{ x, y, w, h }` со смещением (ox, oy). */
@@ -187,21 +187,53 @@ export function schemeBlocks(diagram, layoutFn) {
 
 /**
  * Потоки сообщений между процессами и на пул: трассы в общей системе
- * координат (элементы — боксы своих процессов, пулы и «чёрные ящики» — рамки).
+ * координат. Элементы — боксы своих процессов, пулы и «чёрные ящики» —
+ * рамки (конец линии, не препятствие). **Подписи процессов** (шаг 7 — они
+ * уже расставлены, раньше этих линий) — мягкий коллидер: не препятствие, а
+ * штраф за пересечение в обходе; подпись своего конца линии штрафа не даёт.
+ * **Линии полос схемы** — границы дорожек и пулов — свободные оси обхода.
+ * «Чёрный ящик» — конец без створа: линия падает на его рамку со стороны
+ * элемента (прямая вертикаль, а пересекает она чужие элементы — обход).
+ * Уже проложенные линии (потоки сообщений, линии тока и ассоциации) —
+ * в `avoid`.
  */
 export function routeCrossMessageFlows(diagram, blocks) {
   const boxes = new Map();
+  const labels = [];
   const routed = [];
   const done = new Set();
+  const gridX = new Set();
+  const gridY = new Set();
   for (const b of blocks) {
     if (b.kind !== 'process') continue;
     const ox = b.ox, oy = b.oy;
     for (const [ eid, box ] of b.layout.geom.boxes) {
       boxes.set(eid, [ box[0] + ox, box[1] + oy, box[2], box[3] ]);
     }
+    for (const lab of b.layout.geom.labels) {
+      const r = lab.rect;
+      labels.push([ String(lab.id), [ r[0] + ox, r[1] + oy, r[2], r[3] ] ]);
+    }
+    for (const [ lid, r ] of nestedLabels(b.layout.items, b.layout.geom.boxes)) {
+      labels.push([ lid, [ r[0] + ox, r[1] + oy, r[2], r[3] ] ]);
+    }
+    for (const f of b.layout.geom.flows) {
+      routed.push(f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+    }
     for (const f of b.layout.geom.msg_flows) {
       done.add(f.id);
       routed.push(f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+    }
+    for (const f of b.layout.geom.assoc) {
+      routed.push(f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+    }
+    for (const r of (b.shapes ? b.shapes.values() : [])) {   // пул и дорожки
+      gridX.add(r.x);
+      gridX.add(r.x + r.w);
+      gridY.add(r.y);
+      gridY.add(r.y + r.h);
+      routed.push([ [ r.x, r.y ], [ r.x + r.w, r.y ],
+        [ r.x + r.w, r.y + r.h ], [ r.x, r.y + r.h ], [ r.x, r.y ] ]);
     }
   }
   const pools = new Map();
@@ -214,10 +246,18 @@ export function routeCrossMessageFlows(diagram, blocks) {
     } else {
       const r = b.rect;
       pools.set(b.participant, [ r.x, r.y, r.w, r.h ]);
+      gridX.add(r.x);
+      gridX.add(r.x + r.w);
+      gridY.add(r.y);
+      gridY.add(r.y + r.h);
+      routed.push([ [ r.x, r.y ], [ r.x + r.w, r.y ],
+        [ r.x + r.w, r.y + r.h ], [ r.x, r.y + r.h ], [ r.x, r.y ] ]);
     }
   }
   const out = [];
   const black = new Set(blocks.filter(b => b.kind === 'box').map(b => b.participant));
+  const gx = [ ...gridX ];
+  const gy = [ ...gridY ];
   for (const fid of diagram.messageOrder) {
     if (done.has(fid)) continue;
     const mf = diagram.message_flows.get(fid);
@@ -226,7 +266,11 @@ export function routeCrossMessageFlows(diagram, blocks) {
     if (pools.has(src)) view.set(src, pools.get(src));
     if (pools.has(tgt)) view.set(tgt, pools.get(tgt));
     if (!view.has(src) || !view.has(tgt)) continue;
-    const wps = messageRoute(src, tgt, view, { avoid: routed, drop: black });
+    const labs = labels.filter(([ lid ]) => lid !== src && lid !== tgt)
+      .map(([ , r ]) => r);
+    const wps = messageRoute(src, tgt, view, {
+      avoid: routed, drop: black, labels: labs, gridX: gx, gridY: gy,
+    });
     routed.push(wps);
     out.push({
       id: fid, waypoints: wps, name: mf.name || '', source: src, target: tgt,
@@ -250,19 +294,19 @@ export function placeCrossMessageLabels(diagram, blocks, cross) {
     for (const [ eid, box ] of geom.boxes) {
       geo.boxes.set(eid, [ box[0] + ox, box[1] + oy, box[2], box[3] ]);
     }
-    const addSegs = (prefix, wps) => {
+    const addSegs = (wps) => {
       for (let i = 0; i + 1 < wps.length; i += 1) {
-        geo.segs.push([ prefix, wps[i], wps[i + 1] ]);
+        geo.segs.push([ wps[i], wps[i + 1] ]);
       }
     };
     for (const f of geom.flows) {
-      addSegs('seq:' + f.id, f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+      addSegs(f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
     }
     for (const f of geom.msg_flows) {
-      addSegs('msg:' + f.id, f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+      addSegs(f.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
     }
     for (const a of geom.assoc) {
-      addSegs('assoc:' + a.id, a.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
+      addSegs(a.waypoints.map(p => [ p[0] + ox, p[1] + oy ]));
     }
     for (const pls of geom.places.values()) {
       for (const pl of pls) {
@@ -276,7 +320,7 @@ export function placeCrossMessageLabels(diagram, blocks, cross) {
   }
   for (const f of cross) {
     for (let i = 0; i + 1 < f.waypoints.length; i += 1) {
-      geo.segs.push([ 'msg:' + f.id, f.waypoints[i], f.waypoints[i + 1] ]);
+      geo.segs.push([ f.waypoints[i], f.waypoints[i + 1] ]);
     }
   }
   const out = [];

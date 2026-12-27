@@ -24,21 +24,31 @@ export function rectsOverlap(a, b, eps = EPS) {
  * же, что у теста по габариту.
  */
 export function segHitsRect(p, q, rect, eps = EPS) {
-  const [ x, y, w, h ] = rect;
-  const x0 = x + eps, y0 = y + eps, x1 = x + w - eps, y1 = y + h - eps;
+  const x = rect[0], y = rect[1];
+  const x0 = x + eps, y0 = y + eps;
+  const x1 = x + rect[2] - eps, y1 = y + rect[3] - eps;
   if (x1 <= x0 || y1 <= y0) return false;
-  const dx = q[0] - p[0], dy = q[1] - p[1];
+  const px = p[0], py = p[1];
+  const dx = q[0] - px, dy = q[1] - py;
   let t0 = 0.0, t1 = 1.0;
-  for (const [ d, lo, hi, c ] of [ [ dx, x0, x1, p[0] ], [ dy, y0, y1, p[1] ] ]) {
-    if (Math.abs(d) < eps) {                  // сторона отрезка — точка на оси:
-      if (c <= lo || c >= hi) return false;   // проходит ли она полосу?
-      continue;
-    }
-    let ta = (lo - c) / d;
-    let tb = (hi - c) / d;
+  if (Math.abs(dx) < eps) {                   // сторона отрезка — точка на оси:
+    if (px <= x0 || px >= x1) return false;   // проходит ли она полосу?
+  } else {
+    let ta = (x0 - px) / dx;
+    let tb = (x1 - px) / dx;
     if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
-    t0 = Math.max(t0, ta);
-    t1 = Math.min(t1, tb);
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
+    if (t0 >= t1) return false;
+  }
+  if (Math.abs(dy) < eps) {
+    if (py <= y0 || py >= y1) return false;
+  } else {
+    let ta = (y0 - py) / dy;
+    let tb = (y1 - py) / dy;
+    if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+    if (ta > t0) t0 = ta;
+    if (tb < t1) t1 = tb;
     if (t0 >= t1) return false;
   }
   return true;
@@ -100,39 +110,95 @@ export function segHitsSeg(p, q, r, s, eps = EPS) {
  * порт: первый выход шлюза вбок, остальные вниз и т.п.) — не столкновение.
  */
 export function flowsClash(a, b) {
-  const wa = a.waypoints, wb = b.waypoints;
-  for (const x of [ wa[0], wa[wa.length - 1] ]) {
-    for (const y of [ wb[0], wb[wb.length - 1] ]) {
-      if (Math.abs(x[0] - y[0]) < EPS && Math.abs(x[1] - y[1]) < EPS) {
-        return false;
-      }
-    }
+  return flowsClashWps(a.waypoints, b.waypoints);
+}
+
+export function flowsClashWps(wa, wb) {
+  const na = wa.length, nb = wb.length;
+  const a0 = wa[0], a1 = wa[na - 1], b0 = wb[0], b1 = wb[nb - 1];
+  if ((Math.abs(a0[0] - b0[0]) < EPS && Math.abs(a0[1] - b0[1]) < EPS) ||
+      (Math.abs(a0[0] - b1[0]) < EPS && Math.abs(a0[1] - b1[1]) < EPS) ||
+      (Math.abs(a1[0] - b0[0]) < EPS && Math.abs(a1[1] - b0[1]) < EPS) ||
+      (Math.abs(a1[0] - b1[0]) < EPS && Math.abs(a1[1] - b1[1]) < EPS)) {
+    return false;
   }
-  for (let i = 0; i + 1 < wa.length; i += 1) {
-    for (let j = 0; j + 1 < wb.length; j += 1) {
-      if (segHitsSeg(wa[i], wa[i + 1], wb[j], wb[j + 1])) return true;
+  for (let i = 0; i + 1 < na; i += 1) {
+    const p = wa[i], q = wa[i + 1];
+    for (let j = 0; j + 1 < nb; j += 1) {
+      if (segHitsSeg(p, q, wb[j], wb[j + 1])) return true;
     }
   }
   return false;
 }
 
-/**
- * Число сталкивающихся пар стрелок структуры (`flowsClash`).
- * Линии — коллайдеры: сжатие (шаг 5 поэлементно, шаг 8 полосами) не
- * увеличивает это число — сдвиг не растягивает стрелки сквозь чужие и не
- * сливает их в одну линию. Столкновения, унаследованные с шага 4 (ломаная
- * там выбрана по боксам), не запрет — их сжатие, где может, разводит.
- */
 export function flowsClashes(flows) {
-  const fls = [ ...flows ];
-  let n = 0;
-  for (let i = 0; i < fls.length; i += 1) {
-    for (let j = i + 1; j < fls.length; j += 1) {
-      if (flowsClash(fls[i], fls[j])) n += 1;
+  const fls = flows instanceof Array ? flows : [ ...flows ];
+  const wps = new Array(fls.length);
+  for (let i = 0; i < fls.length; i += 1) wps[i] = fls[i].waypoints;
+  return flowsClashesWps(wps);
+}
+
+export function flowsClashesWps(wpsList) {
+  const n = wpsList.length;
+  const bx0 = new Float64Array(n), by0 = new Float64Array(n);
+  const bx1 = new Float64Array(n), by1 = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const wps = wpsList[i];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let k = 0; k < wps.length; k += 1) {
+      const p = wps[k];
+      if (p[0] < x0) x0 = p[0];
+      if (p[1] < y0) y0 = p[1];
+      if (p[0] > x1) x1 = p[0];
+      if (p[1] > y1) y1 = p[1];
+    }
+    bx0[i] = x0; by0[i] = y0; bx1[i] = x1; by1[i] = y1;
+  }
+  let count = 0;
+  for (let i = 0; i < n; i += 1) {
+    const ax0 = bx0[i], ay0 = by0[i], ax1 = bx1[i], ay1 = by1[i];
+    for (let j = i + 1; j < n; j += 1) {
+      if (ax0 > bx1[j] || bx0[j] > ax1 || ay0 > by1[j] || by0[j] > ay1) continue;
+      if (flowsClashWps(wpsList[i], wpsList[j])) count += 1;
     }
   }
-  return n;
+  return count;
 }
+
+/**
+ * Число столкновений, когда часть ломаных переиспользована из базовой
+ * геометрии (`flows[i] === baseFlows[i]` — объект той же ломаной): пары двух
+ * неизменных потоков дают ровно то же, что в базе (`baseTotal`), поэтому
+ * пересчитываются только пары с участием изменившихся. Возвращает полное
+ * число столкновений (равно `flowsClashes(flows)`).
+ */
+export function flowsClashesReuse(flows, baseFlows, baseTotal) {
+  const n = flows.length;
+  let changed = null;
+  for (let i = 0; i < n; i += 1) {
+    if (flows[i] !== baseFlows[i]) {
+      if (changed === null) changed = [];
+      changed.push(i);
+    }
+  }
+  if (changed === null) return baseTotal;
+  const isCh = new Uint8Array(n);
+  for (let k = 0; k < changed.length; k += 1) isCh[changed[k]] = 1;
+  let baseCh = 0, newCh = 0;
+  for (let k = 0; k < changed.length; k += 1) {
+    const i = changed[k];
+    const bwi = baseFlows[i].waypoints, cwi = flows[i].waypoints;
+    for (let j = 0; j < n; j += 1) {
+      if (j === i) continue;
+      if (isCh[j] === 1 && j < i) continue;       // пара (j, i) уже посчитана
+      if (flowsClashWps(bwi, baseFlows[j].waypoints)) baseCh += 1;
+      if (flowsClashWps(cwi, flows[j].waypoints)) newCh += 1;
+    }
+  }
+  return baseTotal - baseCh + newCh;
+}
+
+
 
 /** Расстояние между прямоугольником (x, y, w, h) и осевым отрезком p–q. */
 export function rectSegDist(rect, p, q) {
@@ -176,4 +242,19 @@ export function segmentsOf(waypoints) {
 /** Копия точки (массив из двух чисел) — геометрия модели не должна алиасить расчёт. */
 export function copyPoint(p) {
   return p ? [ p[0], p[1] ] : null;
+}
+
+
+/** Габариты отрезков ломаных: плоский массив `[x0, y0, x1, y1]` × n. */
+export function segBoxes(segs) {
+  const n = segs.length;
+  const out = new Float64Array(n * 4);
+  for (let i = 0; i < n; i += 1) {
+    const p = segs[i][0], q = segs[i][1];
+    const x0 = p[0] < q[0] ? p[0] : q[0], x1 = p[0] < q[0] ? q[0] : p[0];
+    const y0 = p[1] < q[1] ? p[1] : q[1], y1 = p[1] < q[1] ? q[1] : p[1];
+    const k = i * 4;
+    out[k] = x0; out[k + 1] = y0; out[k + 2] = x1; out[k + 3] = y1;
+  }
+  return out;
 }

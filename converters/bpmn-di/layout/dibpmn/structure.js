@@ -63,8 +63,8 @@ export function layoutStructure(diagram, spId) {
     if (it.attached) attachedOf.set(it.id, it.attached);
   }
 
-  const labelsOk = (nb) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0,
-    { laneGap: LANE_GAP });
+  const labelsOk = (nb, flows) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0,
+    { laneGap: LANE_GAP, flows: flows || null });
   const labelsOkFrag = (nb) => labelsPlaceable(diagram, items, fds, nb, places0, boxes0,
     { kinds: [ 'element', 'flow' ], lines: false, laneGap: LANE_GAP });
   // содержимое дорожки — боксы, артефакты и подписи элементов: предел подъёма

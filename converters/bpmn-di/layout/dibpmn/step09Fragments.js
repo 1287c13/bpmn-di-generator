@@ -1,7 +1,7 @@
 // Шаг 9 порта: финальный сдвиг изолированных фрагментов — `link_catch_roots`,
 // `link_fragment`, `shift_isolated_fragments`, `event_subprocess_roots`,
-// `frag_rects`, `role_band`, `frag_free`, `place_ok`, `find_event_places`,
-// `apply_event_places`.
+// `frag_rects`, `role_band`, `frag_free`, `others_span`, `place_ok`,
+// `find_event_places`, `apply_event_places`.
 
 import { EPS, SPACE } from './constants.js';
 import { rectDist } from './geometry.js';
@@ -149,9 +149,33 @@ export function fragFree(boxes, ids, arts, space) {
 }
 
 /**
- * Кандидат переноса годится: фрагмент в полосе своей дорожки, не на своём
- * прежнем месте, есть чужие элементы его дорожки по x, свободен от соседей,
- * геометрия после переноса валидна и подписи размещаются.
+ * Горизонтальный габарит чужих: `[xmin, xmax]` по боксам и габаритам
+ * артефактов всего, что не входит в фрагмент. Место событийного подпроцесса
+ * обязано в него входить: створ сам по себе (пересечение x-диапазона с
+ * элементом другой роли) не мешает месту вылезти за край схемы — тогда
+ * схема растёт по ширине (27.12.2026).
+ */
+export function othersSpan(boxes, ids, arts) {
+  const own = new Set(ids);
+  let xmin = Infinity, xmax = -Infinity;
+  for (const [ k, b ] of boxes) {
+    if (own.has(k)) continue;
+    xmin = Math.min(xmin, b[0]);
+    xmax = Math.max(xmax, b[0] + b[2]);
+  }
+  for (const [ h, r ] of artRects(arts, boxes)) {
+    if (own.has(h)) continue;
+    xmin = Math.min(xmin, r[0]);
+    xmax = Math.max(xmax, r[0] + r[2]);
+  }
+  return [ xmin, xmax ];
+}
+
+/**
+ * Кандидат переноса годится: фрагмент в полосе своей дорожки, в габарите
+ * чужих по x, не на своём прежнем месте, в створе чужих элементов его
+ * дорожки по x, свободен от соседей, геометрия после переноса валидна и
+ * подписи размещаются.
  */
 export function placeOk(cand, boxes, x, y, fds, arts, roles, space, labelsOk, attached) {
   const [ fx0, fy0, fx1, fy1 ] = fragRects(boxes, cand.ids);
@@ -159,6 +183,8 @@ export function placeOk(cand, boxes, x, y, fds, arts, roles, space, labelsOk, at
   const role = cand.role, ids = cand.ids;
   const [ top, bottom ] = roleBand(boxes, arts, roles, role);
   if (y < top - EPS || y + h > bottom + EPS) return false;
+  const [ xmin, xmax ] = othersSpan(boxes, ids, arts);
+  if (x < xmin - EPS || x + w > xmax + EPS) return false;   // вылезло за габарит чужих
   const orig = cand.orig || [ fx0, fy0, fx1, fy1 ];
   const ox0 = orig[0], ox1 = orig[2];
   if (!(x >= ox1 + EPS || x + w <= ox0 - EPS)) return false;
@@ -245,8 +271,12 @@ export function findEventPlaces(diagram, items, fds, boxes, arts, roles, options
     }
     ysRaw.push([ top, [ 'band', null ] ]);
 
+    // створ чужих элементов, габарит чужих по x и вне своего прежнего
+    // x-диапазона
+    const [ xmin, xmax ] = othersSpan(boxes, ids, arts);
     const xs = sortAnchors(dedupeAnchors(xsRaw)).filter(([ x ]) =>
       (x >= fx1 + EPS || x + w <= fx0 - EPS) &&
+      x >= xmin - EPS && x + w <= xmax + EPS &&
       others.some(e => roles.get(e) !== role &&
                        boxes.get(e)[0] < x + w && x < boxes.get(e)[0] + boxes.get(e)[2]));
     const ysRest = sortAnchors(dedupeAnchors(ysRaw)).filter(([ y ]) =>

@@ -31,15 +31,25 @@ export function wrapWords(words, cap) {
  * длинной строки по `CHAR_W` (у подписи 11px это запас на широкие буквы —
  * нарисованный текст не вылезает за плашку), `h` — число строк · `LABEL_LINE_H`.
  */
+const __plateCache = new Map();
+
 export function plateSize(text) {
-  const words = String(text === null || text === undefined ? '' : text)
-    .split(/\s+/).filter(Boolean);
-  if (!words.length) return { w: 0.0, h: 0.0, lines: [] };
+  const key = String(text === null || text === undefined ? '' : text);
+  const hit = __plateCache.get(key);
+  if (hit !== undefined) return hit;
+  const words = key.split(/\s+/).filter(Boolean);
+  if (!words.length) {
+    const empty = { w: 0.0, h: 0.0, lines: [] };
+    __plateCache.set(key, empty);
+    return empty;
+  }
   const cap = Math.trunc(LABEL_MAX_W / LABEL_CHAR_W);
   const lines = wrapWords(words, cap);
   let longest = 0;
   for (const line of lines) longest = Math.max(longest, line.length);
-  return { w: longest * CHAR_W, h: lines.length * LABEL_LINE_H, lines };
+  const res = { w: longest * CHAR_W, h: lines.length * LABEL_LINE_H, lines };
+  __plateCache.set(key, res);
+  return res;
 }
 
 /**
