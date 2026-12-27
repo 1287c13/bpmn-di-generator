@@ -13,13 +13,35 @@ export function rectsOverlap(a, b, eps = EPS) {
          ay + eps < by + bh && by + eps < ay + ah;
 }
 
-/** Отрезок пересекает внутренность прямоугольника (bbox-тест: отрезки осевые). */
+/**
+ * Отрезок пересекает внутренность прямоугольника (x, y, w, h).
+ *
+ * Отрезок любой ориентации: у ассоциаций (и у обходного маршрута потока
+ * сообщений) звенья диагональные — габарит такого отрезка запрещал бы плашке
+ * место во всём своём прямоугольнике, поэтому отрезок отсекается
+ * прямоугольником (Лианг–Барски). Конец на границе (точка крепления на
+ * стороне бокса) внутренность не задевает; у осевых отрезков результат тот
+ * же, что у теста по габариту.
+ */
 export function segHitsRect(p, q, rect, eps = EPS) {
   const [ x, y, w, h ] = rect;
   const x0 = x + eps, y0 = y + eps, x1 = x + w - eps, y1 = y + h - eps;
-  const sx0 = Math.min(p[0], q[0]), sx1 = Math.max(p[0], q[0]);
-  const sy0 = Math.min(p[1], q[1]), sy1 = Math.max(p[1], q[1]);
-  return sx0 < x1 && sx1 > x0 && sy0 < y1 && sy1 > y0;
+  if (x1 <= x0 || y1 <= y0) return false;
+  const dx = q[0] - p[0], dy = q[1] - p[1];
+  let t0 = 0.0, t1 = 1.0;
+  for (const [ d, lo, hi, c ] of [ [ dx, x0, x1, p[0] ], [ dy, y0, y1, p[1] ] ]) {
+    if (Math.abs(d) < eps) {                  // сторона отрезка — точка на оси:
+      if (c <= lo || c >= hi) return false;   // проходит ли она полосу?
+      continue;
+    }
+    let ta = (lo - c) / d;
+    let tb = (hi - c) / d;
+    if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+    t0 = Math.max(t0, ta);
+    t1 = Math.min(t1, tb);
+    if (t0 >= t1) return false;
+  }
+  return true;
 }
 
 /** Пересекает ли отрезок p–q внутренность прямоугольника (развод A14). */

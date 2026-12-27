@@ -4,7 +4,7 @@
 
 import {
   ARTIFACT_LABEL_GAP, ARTIFACT_TEXT_PAD,
-  CHAR_W_MAX, CONTAINER_TAGS, GROUP_PAD, LABEL_MAX_W, LINE_H, TEXT_INSIDE_TAGS, TEXT_PAD,
+  CHAR_W, CONTAINER_TAGS, GROUP_PAD, LABEL_MAX_W, LINE_H, TEXT_INSIDE_TAGS, TEXT_PAD,
 } from './constants.js';
 import { laneIndex } from './diagram.js';
 import { plateSize, textLines } from './textMetrics.js';
@@ -67,10 +67,10 @@ export function artifactSize(diagram, aid) {
       const lines = textLines(text, LABEL_MAX_W);
       let longest = 0;
       for (const ln of lines) longest = Math.max(longest, ln.length);
-      // ширина рамки — по худшей ширине символа (CHAR_W_MAX): рамка наш бокс,
-      // рендер верстает в него текст; с запасом по худшей букве строка не
-      // вылезает и bpmn.io не режет слово пополам
-      const sw = longest * CHAR_W_MAX + 2 * ARTIFACT_TEXT_PAD;
+      // ширина рамки — той же метрикой, что и перенос (CHAR_W): рамка наш
+      // бокс, рендер верстает в него текст, и перенос в модели совпадает с
+      // переносом рендера
+      const sw = longest * CHAR_W + 2 * ARTIFACT_TEXT_PAD;
       const sh = lines.length * LINE_H + 2 * ARTIFACT_TEXT_PAD;
       return { w: sw, h: sh, shape: { dx: 0.0, dy: 0.0, w: sw, h: sh }, label: null };
     }

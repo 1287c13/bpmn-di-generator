@@ -319,15 +319,25 @@ function labInGeo(lab, geo) {
 
 /**
  * Кандидат невалиден — вылечит ли его рост ячейки? Плашка шире своей ячейки
- * — ячейка растёт до размера плашки; ячейка уже не меньше плашки, но плашка
- * наезжает на содержимое — растут ячейки блокирующих прямоугольников.
+ * — ячейка растёт до размера плашки; кандидат выходит за габарит сетки —
+ * ячейка растёт, пока он не войдёт (элемент центрирован в ячейке: рост на Δ
+ * двигает его на Δ/2 — рост равен удвоенному вылету); ячейка уже не меньше
+ * плашки, но плашка наезжает на содержимое — растут ячейки блокирующих
+ * прямоугольников.
  * Возвращает запись роста `{ cells: [[ci, ri, nw, nh], …] }` или `null`.
  */
 function growToFit(lab, name, rect, state, diagram, grid, items, geo, api) {
   const cx = rect[0] + rect[2] / 2.0;
   const cy = rect[1] + rect[3] / 2.0;
-  if (!inGrid(geo, [ cx, cy, 0.0, 0.0 ])) return null;   // центра нет в сетке
-  const [ ci, ri ] = cellOf(state, cx, cy);
+  const outW = Math.max(0.0, -rect[0], rect[0] + rect[2] - geo.W);
+  const outH = Math.max(0.0, -rect[1], rect[1] + rect[3] - geo.H);
+  let ax = cx, ay = cy;
+  if (!inGrid(geo, [ cx, cy, 0.0, 0.0 ])) {              // центра нет в сетке
+    if (outW <= EPS && outH <= EPS) return null;
+    ax = Math.min(Math.max(cx, 0.0), geo.W);             // крайняя ячейка — у края
+    ay = Math.min(Math.max(cy, 0.0), geo.H);
+  }
+  const [ ci, ri ] = cellOf(state, ax, ay);
   const cw = state.widths[ci];
   const ch = state.heights[ri];
   const addW = Math.max(0.0, lab.w - cw);
@@ -339,14 +349,21 @@ function growToFit(lab, name, rect, state, diagram, grid, items, geo, api) {
       options.push([ [ ci, ri, cw + addW, ch ] ]);
       options.push([ [ ci, ri, cw, ch + addH ] ]);
     }
-  } else {
+  }
+  if (outW > EPS || outH > EPS) {                        // кандидат за габаритом:
+    options.push([ [ ci, ri, cw + addW + 2.0 * outW,     // ячейка растёт, пока
+                      ch + addH + 2.0 * outH ] ]);       // он не войдёт
+  }
+  if (addW <= EPS && addH <= EPS) {
     const conflict = conflictGrowth(rect, geo, state);
-    if (!conflict.length) return null;
-    options.push(conflict.map(c => [ c[0], c[1], c[6], c[7] ]));
-    if (conflict.length > 1) {                           // и по одной
-      for (const c of conflict) options.push([ [ c[0], c[1], c[6], c[7] ] ]);
+    if (conflict.length) {
+      options.push(conflict.map(c => [ c[0], c[1], c[6], c[7] ]));
+      if (conflict.length > 1) {                         // и по одной
+        for (const c of conflict) options.push([ [ c[0], c[1], c[6], c[7] ] ]);
+      }
     }
   }
+  if (!options.length) return null;
   for (const cells of options) {
     const wl = state.widths.slice();
     const hl = state.heights.slice();
@@ -373,12 +390,51 @@ function growToFit(lab, name, rect, state, diagram, grid, items, geo, api) {
 }
 
 /**
+ * Места нет ни у одного кандидата — ячейка подписи растёт на плашку.
+ *
+ * «Нет места» — не приговор: если перебор кандидатов не дал ни одного
+ * валидного и рост по конфликту не нашёлся (`growToFit` вернул `null`), в
+ * этом же проходе растёт ячейка, в которой подпись встала бы: у подписи
+ * элемента — ячейка его бокса, у подписи линии — ячейка центра первого
+ * кандидата. Столбец и строка растут на размер плашки (w, h), сетка
+ * пересчитывается заново, проход начинается сначала — как при любом другом
+ * росте; предохранитель цикла — `MAX_PASSES`. `null` — расти нечего.
+ */
+function noPlaceGrowth(lab, geo, state) {
+  let anchor = null;
+  if (lab.kind === 'element') {
+    const bx = geo.boxes.get(lab.id);
+    if (bx) anchor = [ bx[0] + bx[2] / 2.0, bx[1] + bx[3] / 2.0 ];
+  } else {
+    const cands = candidates(lab, geo);
+    if (cands.length) {
+      const r = cands[0][1];
+      anchor = [ r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 ];
+    }
+  }
+  if (anchor === null) return null;
+  const ax = Math.min(Math.max(anchor[0], 0.0), geo.W);   // якорь у края — крайняя
+  const ay = Math.min(Math.max(anchor[1], 0.0), geo.H);   // ячейка
+  const [ ci, ri ] = cellOf(state, ax, ay);
+  const cw = state.widths[ci];
+  const ch = state.heights[ri];
+  return {
+    id: lab.id, kind: lab.kind, text: lab.text, place: 'grow',
+    cell: [ ci, ri ],
+    cells: [ [ ci, ri, cw + lab.w, ch + lab.h ] ],
+  };
+}
+
+/**
  * Подписи шага 7: цикл до стабилизации (пересчёт сетки при росте ячеек).
  *
  * Проход: геометрия заново → подписи по порядку → для каждой перебор
  * кандидатов: невалидный пропускается; у первого валидного проверяется
  * ячейка — если она меньше подписи, столбец/строка растут, проход
- * начинается заново; иначе кандидат принят.
+ * начинается заново; иначе кандидат принят. Кандидат за габаритом сетки
+ * растит ячейку, пока не войдёт (`growToFit`); если места нет ни у одного
+ * кандидата — ячейка подписи растёт на размер плашки (`noPlaceGrowth`):
+ * «нет места» не бывает.
  *
  * Возвращает `{ state, labels, log }`.
  */
@@ -418,7 +474,11 @@ export function placeLabels(state, diagram, grid, items, api) {
       }
       if (grow !== null) break;
       if (chosen === null) {
-        throw new Error('labels: no place for ' + lab.id + ' ' + JSON.stringify(lab.text));
+        grow = noPlaceGrowth(lab, geo, cur);             // места нет — растёт
+        if (grow === null) {                             // ячейка подписи
+          throw new Error('labels: no place for ' + lab.id + ' ' + JSON.stringify(lab.text));
+        }
+        break;
       }
       const [ name, rect, cell ] = chosen;
       placed.set(lab.id, rect);
